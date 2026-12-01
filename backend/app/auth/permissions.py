@@ -34,6 +34,10 @@ PERM_OPERATIONS_FULL: Final = "operations.full"
 PERM_BYPASS_PAYMENT: Final = "payment.bypass"
 # Edit identitas cabang PO (bukan write Accurate).
 PERM_EDIT_PO_BRANCH: Final = "po.branch.edit"
+# M9.4B — administrative PO cancel/void signal review writes.
+# Not granted to ROLE_ADMIN by default; Super Admin bypass still applies.
+# reports.view alone is insufficient for write decisions.
+PERM_PO_CANCEL_REVIEW: Final = "po.cancel_review.manage"
 # Read-only: lihat tugas seluruh role operasional (bukan alias operations.full).
 PERM_VIEW_ALL_TASKS: Final = "operations.tasks.view_all"
 
@@ -65,6 +69,7 @@ ALL_PERMISSIONS: Final[frozenset[str]] = frozenset(
         PERM_OPERATIONS_FULL,
         PERM_BYPASS_PAYMENT,
         PERM_EDIT_PO_BRANCH,
+        PERM_PO_CANCEL_REVIEW,
         PERM_VIEW_ALL_TASKS,
         PERM_PAINT_VIEW,
         PERM_PAINT_STOCK_VIEW,
@@ -157,6 +162,7 @@ SENSITIVE_MODULE_PERMISSIONS: Final[frozenset[str]] = frozenset(
         PERM_OPERATIONS_FULL,
         PERM_BYPASS_PAYMENT,
         PERM_EDIT_PO_BRANCH,
+        PERM_PO_CANCEL_REVIEW,
         PERM_VIEW_ALL_TASKS,
         PERM_PAINT_EDIT,
         PERM_PAINT_SOFT_DELETE,
