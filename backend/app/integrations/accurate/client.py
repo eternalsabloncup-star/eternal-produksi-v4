@@ -14,6 +14,8 @@ Tidak menulis ke Accurate (GET saja). Tidak memakai REST /{resource}/{id}.
 
 from __future__ import annotations
 
+import random
+import time
 from enum import Enum
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -352,6 +354,18 @@ class AccurateReadClient:
             return []
         return [r for r in rows if isinstance(r, dict)]
 
+    def _retry_backoff_sleep(self, attempt: int) -> None:
+        """Bounded exponential backoff + jitter (probe path only)."""
+        settings = get_settings()
+        base = float(settings.po_missing_recon_retry_backoff_base_seconds)
+        cap = float(settings.po_missing_recon_retry_backoff_max_seconds)
+        if base <= 0:
+            return
+        delay = min(cap, base * (2 ** max(0, attempt - 1)))
+        delay = delay * (0.5 + random.random())  # jitter 50–150%
+        if delay > 0:
+            time.sleep(delay)
+
     def _request_on_db_host(
         self,
         method: str,
@@ -359,6 +373,7 @@ class AccurateReadClient:
         *,
         params: dict[str, Any] | None = None,
         allow_business_failure: bool = False,
+        retry_backoff: bool = False,
     ) -> dict[str, Any]:
         last_err: Exception | None = None
         with self._http(follow_redirects=False) as http:
@@ -380,6 +395,8 @@ class AccurateReadClient:
                     last_err = ConnectionError(
                         f"Koneksi Accurate gagal: {exc.__class__.__name__}"
                     )
+                    if retry_backoff and attempt < _MAX_ATTEMPTS:
+                        self._retry_backoff_sleep(attempt)
                     continue
 
                 if resp.status_code in {301, 302, 307, 308}:
@@ -415,17 +432,23 @@ class AccurateReadClient:
                         last_err = ConnectionError(
                             f"Koneksi Accurate gagal: {exc.__class__.__name__}"
                         )
+                        if retry_backoff and attempt < _MAX_ATTEMPTS:
+                            self._retry_backoff_sleep(attempt)
                         continue
 
                 if resp.status_code == 401 and attempt < _MAX_ATTEMPTS:
                     # Sesi/host kedaluwarsa — buka ulang + re-sign
                     self.clear_session()
+                    if retry_backoff:
+                        self._retry_backoff_sleep(attempt)
                     continue
 
                 if resp.status_code in _RETRYABLE and attempt < _MAX_ATTEMPTS:
                     last_err = ConnectionError(
                         f"Accurate {path} error server HTTP {resp.status_code}"
                     )
+                    if retry_backoff:
+                        self._retry_backoff_sleep(attempt)
                     continue
 
                 if resp.status_code >= 500:
@@ -484,6 +507,7 @@ class AccurateReadClient:
                 PATH_SO_DETAIL,
                 params={"id": str(accurate_id)},
                 allow_business_failure=True,
+                retry_backoff=True,
             )
         except Exception as exc:  # noqa: BLE001 — classified below
             return classify_sales_order_detail_response(

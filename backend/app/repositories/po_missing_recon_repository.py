@@ -1,6 +1,8 @@
 """M9.4C1 — checkpoint + per-PO lookup attempts for missing-SO reconciliation.
 
-Independent from Accurate PO sync checkpoints. Test/bootstrap indexes only.
+Independent from Accurate PO sync checkpoints.
+``ensure_po_missing_recon_indexes`` is for tests / Owner maintenance only —
+runtime reconciliation must call ``require_po_missing_recon_indexes``.
 """
 
 from __future__ import annotations

@@ -156,23 +156,51 @@ class Settings(BaseSettings):
             "PO_MISSING_RECON_ENABLED",
         ),
     )
+    # Conservative production defaults (M9.4C1 readiness): batch ≤10, threshold ≥3.
     po_missing_recon_batch_size: int = Field(
-        default=20,
+        default=10,
         validation_alias=AliasChoices(
             "V4_PO_MISSING_RECON_BATCH_SIZE",
             "PO_MISSING_RECON_BATCH_SIZE",
         ),
         ge=1,
-        le=100,
+        le=10,
     )
     po_missing_recon_min_unavailable: int = Field(
-        default=2,
+        default=3,
         validation_alias=AliasChoices(
             "V4_PO_MISSING_RECON_MIN_UNAVAILABLE",
             "PO_MISSING_RECON_MIN_UNAVAILABLE",
         ),
-        ge=1,
+        ge=3,
         le=10,
+    )
+    po_missing_recon_sleep_seconds: float = Field(
+        default=0.35,
+        validation_alias=AliasChoices(
+            "V4_PO_MISSING_RECON_SLEEP_SECONDS",
+            "PO_MISSING_RECON_SLEEP_SECONDS",
+        ),
+        ge=0.0,
+        le=5.0,
+    )
+    po_missing_recon_retry_backoff_base_seconds: float = Field(
+        default=0.4,
+        validation_alias=AliasChoices(
+            "V4_PO_MISSING_RECON_RETRY_BACKOFF_BASE_SECONDS",
+            "PO_MISSING_RECON_RETRY_BACKOFF_BASE_SECONDS",
+        ),
+        ge=0.0,
+        le=10.0,
+    )
+    po_missing_recon_retry_backoff_max_seconds: float = Field(
+        default=3.0,
+        validation_alias=AliasChoices(
+            "V4_PO_MISSING_RECON_RETRY_BACKOFF_MAX_SECONDS",
+            "PO_MISSING_RECON_RETRY_BACKOFF_MAX_SECONDS",
+        ),
+        ge=0.0,
+        le=30.0,
     )
     receipt_auto_sync_enabled: bool = Field(
         default=False,

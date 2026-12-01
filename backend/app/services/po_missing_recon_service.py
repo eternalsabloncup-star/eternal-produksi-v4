@@ -50,9 +50,20 @@ JOB: Final = missing_recon.JOB_NAME
 OBSERVATION_KIND: Final = "SOURCE_MISSING_CANDIDATE"
 SIGNAL_SOURCE_MISSING_CANDIDATE: Final = "SOURCE_MISSING_CANDIDATE"
 
+# LIVE settings_roles role_key values (2026-12-01 RO evidence).
+NOTICE_ROLE_KP: Final = "kepala_produksi"
+NOTICE_ROLE_DIRECTOR: Final = "director"  # principal absent on LIVE — provisioning prerequisite
+NOTICE_ROLE_HOLDING: Final = "holding_eternal"
+# Env set exclusively by scripts/vps_accurate_po_missing_recon_flock.sh
+FLOCK_HELD_ENV: Final = "ETERNAL_V4_ACCURATE_FLOCK_HELD"
+
 
 class PoMissingReconDisabledError(PermissionError):
     code = "PO_MISSING_RECON_DISABLED"
+
+
+class PoMissingReconFlockRequiredError(PermissionError):
+    code = "PO_MISSING_RECON_FLOCK_REQUIRED"
 
 
 def is_po_missing_recon_enabled() -> bool:
@@ -65,6 +76,29 @@ def require_po_missing_recon_enabled() -> None:
             "Missing-SO reconciliation nonaktif (V4_PO_MISSING_RECON_ENABLED). "
             "Zero Accurate request / zero write."
         )
+
+
+def require_accurate_flock_held(*, allow_without_flock: bool = False) -> None:
+    """Production worker must run under shared Accurate flock wrapper."""
+    import os
+
+    if allow_without_flock:
+        return
+    if os.environ.get(FLOCK_HELD_ENV) == "1":
+        return
+    raise PoMissingReconFlockRequiredError(
+        "Missing-SO reconciliation must run via "
+        "scripts/vps_accurate_po_missing_recon_flock.sh "
+        f"(set {FLOCK_HELD_ENV}=1). Fail-closed — no Accurate bypass."
+    )
+
+
+def missing_notice_recipient_roles(*, escalate_director: bool) -> list[str]:
+    """Advisory recipient role_keys — matches LIVE catalog, no auto-grants."""
+    roles = [NOTICE_ROLE_KP]
+    if escalate_director:
+        roles.extend([NOTICE_ROLE_DIRECTOR, NOTICE_ROLE_HOLDING])
+    return roles
 
 
 def _observed_from_po(po_doc: dict[str, Any]) -> dict[str, Any]:
@@ -227,6 +261,7 @@ def _emit_in_app_notice(
         "G_PARTIALLY_DELIVERED",
         "H_FULLY_DELIVERED",
     }
+    recipient_roles = missing_notice_recipient_roles(escalate_director=escalate)
     notice = {
         "accurate_po_id": accurate_po_id,
         "po_no": as_text(po_doc.get("po_no")),
@@ -238,11 +273,12 @@ def _emit_in_app_notice(
             "Detail Accurate mengembalikan unavailable/UNKNOWN. "
             "Ini BUKAN pembatalan terverifikasi. Tinjau antrian cancel review."
         ),
-        "recipient_roles": ["production-head"]
-        + (["director"] if escalate else []),
+        "recipient_roles": recipient_roles,
         "escalate_director": escalate,
+        "director_recipient_provisioned": False,  # LIVE has no director principal
         "customer_visible": False,
         "source_deleted_verified": False,
+        "advisory_only": True,
     }
     doc, created = missing_recon.upsert_notice_once(
         db, dedupe_key=dedupe_key, notice=notice
@@ -331,18 +367,36 @@ def run_po_missing_recon_cycle(
     client: AccurateReadClient | None = None,
     batch_size: int | None = None,
     min_unavailable: int | None = None,
-    sleep_seconds: float = 0.05,
+    sleep_seconds: float | None = None,
+    allow_without_flock: bool = False,
 ) -> dict[str, Any]:
-    """One bounded reconciliation cycle over known Eternal PO ids."""
+    """One bounded reconciliation cycle over known Eternal PO ids.
+
+    Fail-closed when required indexes are missing (no createIndex here).
+    Production path must hold shared Accurate flock unless allow_without_flock
+    (tests only).
+    """
     require_po_missing_recon_enabled()
-    missing_recon.ensure_po_missing_recon_indexes(db)
-    cancel_reviews.ensure_po_cancel_review_indexes(db)
+    require_accurate_flock_held(allow_without_flock=allow_without_flock)
+    # Refuse — never ensure/create indexes on the runtime path.
+    missing_recon.require_po_missing_recon_indexes(db)
+    cancel_reviews.require_po_cancel_review_indexes(db)
 
     settings = get_settings()
-    batch = int(batch_size or settings.po_missing_recon_batch_size)
-    batch = max(1, min(batch, 100))
-    min_unavail = int(min_unavailable or settings.po_missing_recon_min_unavailable)
-    min_unavail = max(1, min(min_unavail, 10))
+    batch = int(batch_size if batch_size is not None else settings.po_missing_recon_batch_size)
+    batch = max(1, min(batch, 10))
+    min_unavail = int(
+        min_unavailable
+        if min_unavailable is not None
+        else settings.po_missing_recon_min_unavailable
+    )
+    min_unavail = max(3, min(min_unavail, 10))
+    delay = float(
+        sleep_seconds
+        if sleep_seconds is not None
+        else settings.po_missing_recon_sleep_seconds
+    )
+    delay = max(0.0, min(delay, 5.0))
 
     owner_token = acquire_job_lock(db, job=JOB, ttl_seconds=600)
     started = datetime.now(timezone.utc)
@@ -373,8 +427,8 @@ def run_po_missing_recon_cycle(
             )
             results.append(one)
             last_id = as_text(po_doc.get("accurate_id")) or last_id
-            if sleep_seconds > 0:
-                time.sleep(sleep_seconds)
+            if delay > 0:
+                time.sleep(delay)
 
         cycles = int(cp.get("cycles_completed") or 0)
         if len(rows) < batch:
@@ -406,6 +460,10 @@ def run_po_missing_recon_cycle(
             "source_not_found_dictionary_locked": SOURCE_NOT_FOUND_DICTIONARY_LOCKED,
             "po_sync_checkpoint_untouched": True,
             "date_floor_untouched": True,
+            "batch_size": batch,
+            "min_unavailable": min_unavail,
+            "sleep_seconds": delay,
+            "indexes_auto_created": False,
         }
     except AutoSyncLockError:
         raise

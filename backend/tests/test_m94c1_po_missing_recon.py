@@ -1,4 +1,4 @@
-"""M9.4C1 — SO missing reconciliation + in-app notice (review-only)."""
+"""M9.4C1 — SO missing reconciliation readiness (review-only)."""
 
 from __future__ import annotations
 
@@ -25,11 +25,19 @@ from app.services.accurate_so_detail_lookup import (
     classify_sales_order_detail_response,
 )
 from app.services.audit_log import ensure_audit_indexes
+from app.services.index_preflight import MissingRequiredIndexError
 from app.services.po_acceptance import is_po_accepted
 from app.services.po_missing_recon_service import (
+    FLOCK_HELD_ENV,
+    NOTICE_ROLE_DIRECTOR,
+    NOTICE_ROLE_HOLDING,
+    NOTICE_ROLE_KP,
     OBSERVATION_KIND,
     PoMissingReconDisabledError,
+    PoMissingReconFlockRequiredError,
+    missing_notice_recipient_roles,
     open_or_refresh_missing_candidate,
+    require_accurate_flock_held,
     require_po_missing_recon_enabled,
     run_po_missing_recon_cycle,
 )
@@ -95,6 +103,16 @@ def _prep(db: Database, monkeypatch) -> None:
     clear_settings_cache()
 
 
+def _run(db: Database, client: _FakeAccurateClient, **kwargs: Any) -> dict[str, Any]:
+    return run_po_missing_recon_cycle(
+        db,
+        client=client,
+        allow_without_flock=True,
+        sleep_seconds=0,
+        **kwargs,
+    )
+
+
 def _unavailable(notices: list[str] | None = None) -> dict[str, Any]:
     return classify_sales_order_detail_response(
         http_status=200,
@@ -111,9 +129,6 @@ def _present() -> dict[str, Any]:
         http_status=200,
         payload={"s": True, "d": {"id": 1, "number": "PO/OK", "status": "QUEUE"}},
     )
-
-
-# --- Phase 1 classifier ----------------------------------------------------
 
 
 def test_present_detail_classified() -> None:
@@ -145,9 +160,6 @@ def test_timeout_and_429_and_auth_not_deletion() -> None:
     assert a["lookup_outcome"] == OUTCOME_AUTH_FAILURE
 
 
-# --- Reconciliation --------------------------------------------------------
-
-
 def test_disabled_by_default(monkeypatch) -> None:
     monkeypatch.delenv("V4_PO_MISSING_RECON_ENABLED", raising=False)
     monkeypatch.setenv("V4_PO_MISSING_RECON_ENABLED", "false")
@@ -161,14 +173,52 @@ def test_disabled_by_default(monkeypatch) -> None:
         pass
 
 
+def test_flock_required_fail_closed(monkeypatch) -> None:
+    monkeypatch.delenv(FLOCK_HELD_ENV, raising=False)
+    try:
+        require_accurate_flock_held(allow_without_flock=False)
+        raise AssertionError("expected flock required")
+    except PoMissingReconFlockRequiredError:
+        pass
+    monkeypatch.setenv(FLOCK_HELD_ENV, "1")
+    require_accurate_flock_held(allow_without_flock=False)
+
+
+def test_missing_indexes_fail_closed_no_auto_create(db: Database, monkeypatch) -> None:
+    monkeypatch.setenv("V4_PO_MISSING_RECON_ENABLED", "true")
+    from app.config import clear_settings_cache
+    from app.services.index_preflight import clear_index_verification_cache
+
+    clear_settings_cache()
+    clear_index_verification_cache(db=db)
+    # Drop collections so indexes are absent.
+    for name in (
+        missing_recon.CHECKPOINT_COLLECTION,
+        missing_recon.ATTEMPTS_COLLECTION,
+        missing_recon.NOTICES_COLLECTION,
+        cancel_reviews.EVENTS_COLLECTION,
+        cancel_reviews.STATE_COLLECTION,
+    ):
+        db.drop_collection(name)
+    _seed_po(db, "97100")
+    client = _FakeAccurateClient({"97100": _unavailable()})
+    try:
+        _run(db, client, batch_size=5, min_unavailable=3)
+        raise AssertionError("expected MissingRequiredIndexError")
+    except MissingRequiredIndexError:
+        pass
+    # Still absent — worker must not have created them.
+    assert missing_recon.CHECKPOINT_COLLECTION not in db.list_collection_names()
+
+
 def test_present_so_no_candidate(db: Database, monkeypatch) -> None:
     _prep(db, monkeypatch)
     _seed_po(db, "97001")
     client = _FakeAccurateClient({"97001": _present()})
-    out = run_po_missing_recon_cycle(
-        db, client=client, batch_size=10, min_unavailable=2, sleep_seconds=0
-    )
+    out = _run(db, client, batch_size=10, min_unavailable=3)
     assert out["processed"] == 1
+    assert out["batch_size"] == 10
+    assert out["indexes_auto_created"] is False
     assert out["results"][0]["candidate_opened_or_refreshed"] is False
     assert cancel_reviews.get_state(db, "97001") is None
 
@@ -177,14 +227,10 @@ def test_unavailable_opens_candidate_after_threshold(db: Database, monkeypatch) 
     _prep(db, monkeypatch)
     doc = _seed_po(db, "97002", accepted=True)
     client = _FakeAccurateClient({"97002": _unavailable()})
-    run_po_missing_recon_cycle(
-        db, client=client, batch_size=10, min_unavailable=2, sleep_seconds=0
-    )
-    # First pass consecutive=1 — no open yet
-    assert cancel_reviews.get_state(db, "97002") is None
-    run_po_missing_recon_cycle(
-        db, client=client, batch_size=10, min_unavailable=2, sleep_seconds=0
-    )
+    for _ in range(2):
+        _run(db, client, batch_size=10, min_unavailable=3)
+        assert cancel_reviews.get_state(db, "97002") is None
+    _run(db, client, batch_size=10, min_unavailable=3)
     state = cancel_reviews.get_state(db, "97002")
     assert state is not None
     assert state["observation_kind"] == OBSERVATION_KIND
@@ -192,13 +238,12 @@ def test_unavailable_opens_candidate_after_threshold(db: Database, monkeypatch) 
     assert state["source_deleted_verified"] is False
     assert state["operational_enforcement_active"] is False
     assert is_po_accepted(doc) is True
-    # Notice deduped
     n1 = missing_recon.find_notice(db, "missing-candidate:97002")
     assert n1 is not None
     assert n1["customer_visible"] is False
-    run_po_missing_recon_cycle(
-        db, client=client, batch_size=10, min_unavailable=2, sleep_seconds=0
-    )
+    assert NOTICE_ROLE_KP in n1["recipient_roles"]
+    assert n1["advisory_only"] is True
+    _run(db, client, batch_size=10, min_unavailable=3)
     assert (
         missing_recon.notices_collection(db).count_documents(
             {"dedupe_key": "missing-candidate:97002"}
@@ -218,10 +263,8 @@ def test_auth_failure_does_not_open_candidate(db: Database, monkeypatch) -> None
         error=AccurateAuthError("nope", code="accurate_http_error"),
     )
     client = _FakeAccurateClient({"97003": auth})
-    for _ in range(3):
-        run_po_missing_recon_cycle(
-            db, client=client, batch_size=10, min_unavailable=1, sleep_seconds=0
-        )
+    for _ in range(5):
+        _run(db, client, batch_size=10, min_unavailable=3)
     assert cancel_reviews.get_state(db, "97003") is None
 
 
@@ -230,10 +273,10 @@ def test_idempotent_candidate_open(db: Database, monkeypatch) -> None:
     doc = _seed_po(db, "97004")
     lookup = _unavailable()
     open_or_refresh_missing_candidate(
-        db, doc, lookup=lookup, consecutive_unavailable=2
+        db, doc, lookup=lookup, consecutive_unavailable=3
     )
     open_or_refresh_missing_candidate(
-        db, doc, lookup=lookup, consecutive_unavailable=3
+        db, doc, lookup=lookup, consecutive_unavailable=4
     )
     assert len(cancel_reviews.list_events(db, "97004")) == 1
 
@@ -250,9 +293,8 @@ def test_review_does_not_mutate_ops(db: Database, monkeypatch) -> None:
         }
     )
     client = _FakeAccurateClient({"97005": _unavailable()})
-    run_po_missing_recon_cycle(
-        db, client=client, batch_size=5, min_unavailable=1, sleep_seconds=0
-    )
+    for _ in range(3):
+        _run(db, client, batch_size=5, min_unavailable=3)
     after = db["accurate_sales_orders"].find_one({"accurate_id": "97005"})
     assert is_po_accepted(after) is True
     alloc = db["production_allocations"].find_one({"allocation_id": "alloc:97005:1"})
@@ -260,7 +302,33 @@ def test_review_does_not_mutate_ops(db: Database, monkeypatch) -> None:
     assert after.get("operational", {}).get("cancel_control") is None
 
 
-def test_api_notices_branch_acl(db: Database, app_client: TestClient, monkeypatch) -> None:
+def test_recipient_role_mapping() -> None:
+    assert missing_notice_recipient_roles(escalate_director=False) == [NOTICE_ROLE_KP]
+    escalated = missing_notice_recipient_roles(escalate_director=True)
+    assert NOTICE_ROLE_KP in escalated
+    assert NOTICE_ROLE_DIRECTOR in escalated
+    assert NOTICE_ROLE_HOLDING in escalated
+
+
+def test_batch_cap_and_independent_checkpoint(db: Database, monkeypatch) -> None:
+    _prep(db, monkeypatch)
+    for i in range(15):
+        _seed_po(db, str(98000 + i))
+    client = _FakeAccurateClient(
+        {str(98000 + i): _present() for i in range(15)}
+    )
+    out = _run(db, client, batch_size=50, min_unavailable=3)
+    assert out["processed"] == 10  # hard cap
+    assert out["batch_size"] == 10
+    cp = missing_recon.load_checkpoint(db)
+    assert cp.get("cursor_accurate_id")
+    # PO auto-sync status collection untouched by missing recon.
+    assert db["accurate_auto_sync_status"].count_documents({}) == 0
+
+
+def test_api_notices_branch_acl_and_kp_visibility(
+    db: Database, app_client: TestClient, monkeypatch
+) -> None:
     _prep(db, monkeypatch)
     create_admin_user(
         db,
@@ -278,13 +346,33 @@ def test_api_notices_branch_acl(db: Database, app_client: TestClient, monkeypatc
         effective_module_permissions=[PERM_PO_CANCEL_REVIEW, PERM_VIEW_REPORTS],
         branch_ids=["99"],
     )
+    upsert_test_user(
+        db,
+        email="kp50@eternal.local",
+        password=PASSWORD,
+        role="kepala_produksi",
+        operational_role=None,
+        effective_module_permissions=[
+            "operations.full",
+            "reports.view",
+            "access.all_modules",
+        ],
+        branch_ids=["50"],
+    )
     doc = _seed_po(db, "97006")
     open_or_refresh_missing_candidate(
-        db, doc, lookup=_unavailable(), consecutive_unavailable=2
+        db, doc, lookup=_unavailable(), consecutive_unavailable=3
     )
     from app.services.po_missing_recon_service import _emit_in_app_notice
 
-    _emit_in_app_notice(db, doc, lifecycle_risk_class="A_NOT_ACCEPTED")
+    notice = _emit_in_app_notice(
+        db, doc, lifecycle_risk_class="D_PRODUCTION_IN_PROGRESS"
+    )
+    assert notice is not None
+    assert NOTICE_ROLE_KP in notice["recipient_roles"]
+    assert NOTICE_ROLE_DIRECTOR in notice["recipient_roles"]
+    assert NOTICE_ROLE_HOLDING in notice["recipient_roles"]
+    assert notice["customer_visible"] is False
 
     login = app_client.post(
         "/api/auth/login",
@@ -298,14 +386,18 @@ def test_api_notices_branch_acl(db: Database, app_client: TestClient, monkeypatc
     assert res.status_code == 200
     assert res.json()["count"] == 0
 
-    owner_login = app_client.post(
+    kp_login = app_client.post(
         "/api/auth/login",
-        json={"email": "owner@eternal.local", "password": PASSWORD},
+        json={"email": "kp50@eternal.local", "password": PASSWORD},
     )
-    oh = {"X-CSRF-Token": owner_login.json()["csrf_token"]}
-    res2 = app_client.get(
-        "/api/po-cancellation-reviews/notices/missing-source", headers=oh
+    assert kp_login.status_code == 200
+    kh = {"X-CSRF-Token": kp_login.json()["csrf_token"]}
+    res_kp = app_client.get(
+        "/api/po-cancellation-reviews/notices/missing-source", headers=kh
     )
-    assert res2.status_code == 200
-    assert res2.json()["count"] >= 1
-    assert res2.json()["customer_visible"] is False
+    assert res_kp.status_code == 200
+    body = res_kp.json()
+    assert body["count"] >= 1
+    assert body["customer_visible"] is False
+    assert body["enforcement_active"] is False
+    assert all(item.get("customer_visible") is False for item in body["items"])
