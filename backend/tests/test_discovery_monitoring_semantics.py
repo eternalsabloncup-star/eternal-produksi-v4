@@ -18,6 +18,15 @@ from tests.test_po_pagination_checkpoint import UniverseClient, _enable
 @pytest.fixture()
 def pdb(db: Database) -> Database:
     ensure_auto_sync_status_indexes(db)
+    from app.repositories.org_master_repository import (
+        ensure_org_master_indexes,
+        upsert_branch,
+    )
+
+    # Sama dengan fixture pagination — ingest PO butuh cabang kanonis.
+    ensure_org_master_indexes(db)
+    upsert_branch(db, code="50", name="Yogyakarta", is_active=True)
+    upsert_branch(db, code="150", name="Semarang", is_active=True)
     return db
 
 
