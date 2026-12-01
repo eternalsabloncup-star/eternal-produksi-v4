@@ -479,25 +479,88 @@ def _light_identity(light: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _printed_qty_maps(
+    db: Database, light_rows: list[dict[str, Any]]
+) -> tuple[dict[str, float], dict[tuple[str, str], float]]:
+    """Qty cetak ledger per allocation_id dan per pasangan PO+line — satu agregasi."""
+    from app.repositories.task_repository import tasks_collection
+
+    pair_keys = {
+        (str(r["accurate_po_id"]), str(r["accurate_line_id"])) for r in light_rows
+    }
+    if not pair_keys:
+        return {}, {}
+    po_ids = list({po for po, _line in pair_keys})
+    line_ids = list({line for _po, line in pair_keys})
+    by_alloc: dict[str, float] = {}
+    by_pair: dict[tuple[str, str], float] = {}
+    for row in tasks_collection(db).aggregate(
+        [
+            {
+                "$match": {
+                    "task_type": "cetak",
+                    "ref.accurate_po_id": {"$in": po_ids},
+                    "ref.accurate_line_id": {"$in": line_ids},
+                }
+            },
+            {
+                "$group": {
+                    "_id": {
+                        "po": "$ref.accurate_po_id",
+                        "line": "$ref.accurate_line_id",
+                        "alloc": "$ref.allocation_id",
+                    },
+                    "total": {"$sum": "$qty_confirmed"},
+                }
+            },
+        ]
+    ):
+        key_doc = row.get("_id") if isinstance(row.get("_id"), dict) else {}
+        po_k = str(key_doc.get("po") or "")
+        line_k = str(key_doc.get("line") or "")
+        pair = (po_k, line_k)
+        if pair not in pair_keys:
+            continue
+        printed = float(row.get("total") or 0)
+        aid = str(key_doc.get("alloc") or "")
+        if aid:
+            by_alloc[aid] = by_alloc.get(aid, 0.0) + printed
+        by_pair[pair] = by_pair.get(pair, 0.0) + printed
+    return by_alloc, by_pair
+
+
 def _expand_board_rows(
     light_rows: list[dict[str, Any]],
     allocs_by_pair: dict[tuple[str, str], list[dict[str, Any]]],
     labels: dict[str, str],
+    *,
+    printed_by_alloc: dict[str, float] | None = None,
+    printed_by_pair: dict[tuple[str, str], float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Satu alokasi aktif = satu baris. Sisa qty = satu baris remainder."""
+    """Satu alokasi aktif = satu baris. Sisa qty = satu baris remainder.
+
+    Qty cetak diisi sebelum sort/pagination dari ledger batch, sama sumbernya
+    dengan printed_qty_for_allocation / printed_qty_for_line.
+    """
+    printed_by_alloc = printed_by_alloc or {}
+    printed_by_pair = printed_by_pair or {}
     rows: list[dict[str, Any]] = []
     for light in light_rows:
         ident = _light_identity(light)
         key = (ident["accurate_po_id"], ident["accurate_line_id"])
         allocs = list(allocs_by_pair.get(key) or [])
         target = float(ident["qty_target"] or 0)
+        # Sama semantik qty_unallocated: qty_target - jumlah qty alokasi aktif.
         allocated = sum(float(a.get("qty") or 0) for a in allocs)
         remaining = max(target - allocated, 0.0)
+        active_printed = 0.0
         for alloc in allocs:
             aid = str(alloc.get("allocation_id") or "")
             schedule_date = str(alloc.get("schedule_date") or "").strip()
             if len(schedule_date) >= 10:
                 schedule_date = schedule_date[:10]
+            printed = float(printed_by_alloc.get(aid) or 0)
+            active_printed += printed
             rows.append(
                 {
                     **ident,
@@ -508,12 +571,14 @@ def _expand_board_rows(
                     "created_at": alloc.get("created_at"),
                     "display_qty_allocated": float(alloc.get("qty") or 0),
                     "display_qty_unallocated": 0.0,
+                    "display_qty_printed": printed,
                     "display_operator": _operator_cell(
                         str(alloc.get("operator_email") or ""), labels
                     ),
                 }
             )
         if not allocs or remaining > 0:
+            line_printed = float(printed_by_pair.get(key) or 0)
             rows.append(
                 {
                     **ident,
@@ -524,6 +589,7 @@ def _expand_board_rows(
                     "created_at": None,
                     "display_qty_allocated": 0.0,
                     "display_qty_unallocated": remaining,
+                    "display_qty_printed": max(line_printed - active_printed, 0.0),
                     "display_operator": "",
                 }
             )
@@ -664,6 +730,8 @@ def _overlay_board_row(
     item["display_qty_unallocated"] = float(skeleton["display_qty_unallocated"])
     item["display_schedule_date"] = str(skeleton.get("schedule_date") or "")
     item["display_operator"] = str(skeleton.get("display_operator") or "")
+    # Qty cetak sudah diisi sebelum sort; overlay hanya menyelaraskan label modal.
+    item["display_qty_printed"] = float(skeleton.get("display_qty_printed") or 0)
     allocations = list(state.get("allocations") or [])
     if skeleton["row_kind"] == "allocation":
         aid = str(skeleton.get("board_allocation_id") or "")
@@ -671,9 +739,8 @@ def _overlay_board_row(
             (a for a in allocations if str(a.get("allocation_id") or "") == aid),
             None,
         )
-        if alloc is None:
-            item["display_qty_printed"] = 0.0
-        else:
+        if alloc is not None:
+            # Sumber ledger halaman: printed_qty_for_allocation pada state.
             item["display_qty_printed"] = float(alloc.get("qty_printed") or 0)
             name = str(alloc.get("operator_display_name") or "").strip()
             item["display_operator"] = name or USER_NAME_UNAVAILABLE
@@ -803,6 +870,7 @@ def build_accepted_schedule_board(
     # Checklist header dari scope q (sebelum filter kolom) agar opsi tidak hilang.
     facets = _facets_from_light_rows(light_rows)
     allocs_by_pair = _load_active_allocs_for_pairs(db, light_rows)
+    printed_by_alloc, printed_by_pair = _printed_qty_maps(db, light_rows)
     operator_emails = {
         str(alloc.get("operator_email") or "")
         for allocs in allocs_by_pair.values()
@@ -810,7 +878,11 @@ def build_accepted_schedule_board(
     }
     operator_labels = _active_operator_labels(db, operator_emails)
     expanded_for_facets = _expand_board_rows(
-        light_rows, allocs_by_pair, operator_labels
+        light_rows,
+        allocs_by_pair,
+        operator_labels,
+        printed_by_alloc=printed_by_alloc,
+        printed_by_pair=printed_by_pair,
     )
     facets["operators"] = sorted(
         {
@@ -829,9 +901,16 @@ def build_accepted_schedule_board(
 
     item_filters, row_filters = _split_board_filters(column_filters)
     filtered = _apply_column_filters(light_rows, item_filters)
-    # KPI tetap grain item, termasuk saat filter operator hanya memotong baris tampilan.
+    # KPI tetap grain item setelah filter item. Filter operator/tanggal hanya
+    # memotong baris tampilan — tidak mendefinisikan ulang KPI per alokasi.
     kpi = _board_kpi_from_light_rows(db, filtered)
-    display_rows = _expand_board_rows(filtered, allocs_by_pair, operator_labels)
+    display_rows = _expand_board_rows(
+        filtered,
+        allocs_by_pair,
+        operator_labels,
+        printed_by_alloc=printed_by_alloc,
+        printed_by_pair=printed_by_pair,
+    )
     display_rows = _apply_display_row_filters(display_rows, row_filters)
     if sort_by:
         sorted_rows = _sort_display_rows(

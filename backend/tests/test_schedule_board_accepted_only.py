@@ -463,15 +463,17 @@ def _put_alloc(
     schedule_date: str,
     created_at: datetime,
     operator_email: str = "op@eternal.local",
+    accurate_line_id: str | None = None,
 ) -> None:
     from app.repositories.schedule_repository import insert_allocation
 
+    line = accurate_line_id or _line_id(aid)
     insert_allocation(
         db,
         allocation_id=allocation_id,
         accurate_po_id=aid,
         po_no=f"PO/BULK/{aid}",
-        accurate_line_id=_line_id(aid),
+        accurate_line_id=line,
         item_code="CUP-0",
         operator_email=operator_email,
         qty=qty,
@@ -706,3 +708,293 @@ def test_board_pagination_expands_before_page_cut(db: Database) -> None:
     assert explicit["items"][0]["display_schedule_date"] == "2026-11-01"
     assert explicit["items"][-1]["row_kind"] == "remainder"
     assert explicit["sort_by"] == "scheduleDates"
+
+
+def _confirm_print_alloc(
+    db: Database,
+    *,
+    accurate_po_id: str,
+    accurate_line_id: str,
+    allocation_id: str,
+    qty: float,
+) -> None:
+    from app.domain.operational import TaskRef, build_task_key
+    from app.repositories import master_repository as master
+    from app.repositories import task_repository as tasks
+
+    master.seed_master_defaults(db)
+    ref = TaskRef(
+        accurate_po_id=accurate_po_id,
+        accurate_line_id=accurate_line_id,
+        allocation_id=allocation_id,
+    )
+    tasks.upsert_task(
+        db,
+        task_type="cetak",
+        scope="po_line_allocation",
+        assigned_role="operator",
+        ref=ref,
+        qty_target=qty + 10_000,
+        label="Cetak",
+    )
+    tasks.confirm_task_qty(
+        db,
+        task_key=build_task_key("cetak", "po_line_allocation", ref),
+        qty=qty,
+        actor_email="operator@eternal.local",
+        actor_role="operator",
+        idempotency_key=f"print-{allocation_id}-{qty}",
+    )
+
+
+def test_board_qty_printed_sort_before_pagination(db: Database) -> None:
+    """Qty Cetak harus diurutkan dari ledger sebelum page cut — bukan setelah overlay."""
+    from app.repositories.po_repository import get_by_accurate_id
+
+    _bulk_accepted_pos(db, 1, start=383000)
+    _set_qty(db, "383000", 1000)
+    prints = (10.0, 300.0, 50.0, 200.0)
+    for i, printed in enumerate(prints, start=1):
+        aid = f"alloc:383000-L0:{i}"
+        _put_alloc(
+            db,
+            aid="383000",
+            allocation_id=aid,
+            qty=200,
+            schedule_date=f"2026-11-{10 + i:02d}",
+            created_at=datetime(2026, 11, i, 8, 0, tzinfo=timezone.utc),
+        )
+        _confirm_print_alloc(
+            db,
+            accurate_po_id="383000",
+            accurate_line_id=_line_id("383000"),
+            allocation_id=aid,
+            qty=printed,
+        )
+
+    desc_p1 = scheduling_service.build_accepted_schedule_board(
+        db, sort_by="qtyPrinted", sort_dir="desc", page=1, page_size=2
+    )
+    desc_p2 = scheduling_service.build_accepted_schedule_board(
+        db, sort_by="qtyPrinted", sort_dir="desc", page=2, page_size=2
+    )
+    # 4 alokasi × 200 + sisa 200 → 5 baris. Sort desc: 300,200,50,10, lalu sisa 0.
+    assert desc_p1["total"] == 5
+    assert [r["display_qty_printed"] for r in desc_p1["items"]] == [300.0, 200.0]
+    assert [r["row_kind"] for r in desc_p1["items"]] == ["allocation", "allocation"]
+    assert [r["display_qty_printed"] for r in desc_p2["items"]] == [50.0, 10.0]
+    desc_p3 = scheduling_service.build_accepted_schedule_board(
+        db, sort_by="qtyPrinted", sort_dir="desc", page=3, page_size=2
+    )
+    assert len(desc_p3["items"]) == 1
+    assert desc_p3["items"][0]["row_kind"] == "remainder"
+    assert desc_p3["items"][0]["display_qty_printed"] == 0.0
+
+    asc_p1 = scheduling_service.build_accepted_schedule_board(
+        db, sort_by="qtyPrinted", sort_dir="asc", page=1, page_size=2
+    )
+    asc_p2 = scheduling_service.build_accepted_schedule_board(
+        db, sort_by="qtyPrinted", sort_dir="asc", page=2, page_size=2
+    )
+    asc_p3 = scheduling_service.build_accepted_schedule_board(
+        db, sort_by="qtyPrinted", sort_dir="asc", page=3, page_size=2
+    )
+    # Asc: sisa 0 dulu, lalu 10,50,200,300.
+    assert [r["display_qty_printed"] for r in asc_p1["items"]] == [0.0, 10.0]
+    assert asc_p1["items"][0]["row_kind"] == "remainder"
+    assert [r["display_qty_printed"] for r in asc_p2["items"]] == [50.0, 200.0]
+    assert [r["display_qty_printed"] for r in asc_p3["items"]] == [300.0]
+
+    # Overlay halaman sama dengan nilai yang dipakai sort.
+    for row in desc_p1["items"] + desc_p2["items"]:
+        if row["row_kind"] != "allocation":
+            continue
+        state = scheduling_service.line_schedule_state(
+            db,
+            get_by_accurate_id(db, "383000"),
+            _line_id("383000"),
+        )
+        alloc = next(
+            a
+            for a in state["allocations"]
+            if a["allocation_id"] == row["board_allocation_id"]
+        )
+        assert row["display_qty_printed"] == float(alloc["qty_printed"])
+
+
+def test_board_remainder_matches_line_schedule_state(db: Database) -> None:
+    """Sisa board = qty_unallocated otoritatif untuk line id unik."""
+    from app.repositories.po_repository import get_by_accurate_id
+    from app.repositories.schedule_repository import update_allocation_qty
+
+    _bulk_accepted_pos(db, 1, start=384000)
+    _set_qty(db, "384000", 1000)
+    po = get_by_accurate_id(db, "384000")
+    line = _line_id("384000")
+
+    empty = scheduling_service.build_accepted_schedule_board(db)
+    state0 = scheduling_service.line_schedule_state(db, po, line)
+    assert empty["items"][0]["display_qty_unallocated"] == state0["qty_unallocated"] == 1000
+
+    _put_alloc(
+        db,
+        aid="384000",
+        allocation_id="alloc:384000-L0:1",
+        qty=400,
+        schedule_date="2026-11-16",
+        created_at=datetime(2026, 11, 16, 8, 0, tzinfo=timezone.utc),
+    )
+    _confirm_print_alloc(
+        db,
+        accurate_po_id="384000",
+        accurate_line_id=line,
+        allocation_id="alloc:384000-L0:1",
+        qty=40,
+    )
+    partial = scheduling_service.build_accepted_schedule_board(db)
+    state1 = scheduling_service.line_schedule_state(db, po, line)
+    rem = next(r for r in partial["items"] if r["row_kind"] == "remainder")
+    assert rem["display_qty_unallocated"] == state1["qty_unallocated"] == 600
+    assert rem["qty_target"] == state1["qty_target"] == 1000
+    alloc_row = next(r for r in partial["items"] if r["row_kind"] == "allocation")
+    assert alloc_row["display_qty_printed"] == 40
+    assert rem["display_qty_printed"] == 0
+
+    update_allocation_qty(
+        db,
+        allocation_id="alloc:384000-L0:1",
+        qty=250,
+        actor_email="test",
+        reason="revisi",
+    )
+    revised = scheduling_service.build_accepted_schedule_board(db)
+    state2 = scheduling_service.line_schedule_state(db, get_by_accurate_id(db, "384000"), line)
+    rem2 = next(r for r in revised["items"] if r["row_kind"] == "remainder")
+    assert rem2["display_qty_unallocated"] == state2["qty_unallocated"] == 750
+    assert rem2["row_key"] == "384000:384000-L0:remainder"
+
+    update_allocation_qty(
+        db,
+        allocation_id="alloc:384000-L0:1",
+        qty=0,
+        actor_email="test",
+        reason="lepas",
+    )
+    released = scheduling_service.build_accepted_schedule_board(db)
+    state3 = scheduling_service.line_schedule_state(db, get_by_accurate_id(db, "384000"), line)
+    rem3 = next(r for r in released["items"] if r["row_kind"] == "remainder")
+    assert rem3["display_qty_unallocated"] == state3["qty_unallocated"] == 1000
+    # Cetak historis pada alokasi released tetap terbaca di baris sisa.
+    assert rem3["display_qty_printed"] == state3["qty_printed"] == 40
+
+    db["accurate_sales_orders"].update_one(
+        {"accurate_id": "384000"},
+        {"$set": {"header.items.0.qty": 800}},
+    )
+    target_changed = scheduling_service.build_accepted_schedule_board(db)
+    state4 = scheduling_service.line_schedule_state(
+        db, get_by_accurate_id(db, "384000"), line
+    )
+    rem4 = next(r for r in target_changed["items"] if r["row_kind"] == "remainder")
+    assert rem4["qty_target"] == state4["qty_target"] == 800
+    assert rem4["display_qty_unallocated"] == state4["qty_unallocated"] == 800
+
+
+def test_board_kpi_ignores_operator_row_filter(db: Database) -> None:
+    """Filter operator memotong baris tampilan; KPI tetap grain item tanpa double count."""
+    from app.repositories.settings_user_repository import operator_display_label
+
+    _bulk_accepted_pos(db, 1, start=385000)
+    _set_qty(db, "385000", 1000)
+    db["users"].insert_one(
+        {
+            "email_normalized": "noval@eternal.local",
+            "display_name": "Noval",
+            "operational_role": "operator",
+            "is_active": True,
+            "role": "user",
+            "password_hash": "x",
+        }
+    )
+    db["users"].insert_one(
+        {
+            "email_normalized": "budi@eternal.local",
+            "display_name": "Budi",
+            "operational_role": "operator",
+            "is_active": True,
+            "role": "user",
+            "password_hash": "x",
+        }
+    )
+    _put_alloc(
+        db,
+        aid="385000",
+        allocation_id="alloc:385000-L0:1",
+        qty=400,
+        schedule_date="2026-11-16",
+        created_at=datetime(2026, 11, 16, 8, 0, tzinfo=timezone.utc),
+        operator_email="noval@eternal.local",
+    )
+    _put_alloc(
+        db,
+        aid="385000",
+        allocation_id="alloc:385000-L0:2",
+        qty=300,
+        schedule_date="2026-11-20",
+        created_at=datetime(2026, 11, 20, 8, 0, tzinfo=timezone.utc),
+        operator_email="budi@eternal.local",
+    )
+    full = scheduling_service.build_accepted_schedule_board(db)
+    filtered = scheduling_service.build_accepted_schedule_board(
+        db,
+        column_filters={
+            "operators": [operator_display_label("Noval", "noval@eternal.local")]
+        },
+    )
+    assert filtered["total"] == 1
+    assert filtered["items"][0]["board_allocation_id"] == "alloc:385000-L0:1"
+    assert filtered["kpi"] == full["kpi"]
+    assert filtered["kpi"]["print_line_count"] == 1
+    assert filtered["kpi"]["total_qty_so"] == 1000
+    assert filtered["kpi"]["qty_allocated"] == 700
+
+
+def test_board_expand_query_budget(db: Database) -> None:
+    """Expand tidak menambah N+1: satu query alokasi + satu agregasi cetak."""
+    import time
+
+    from app.repositories.schedule_repository import allocations_collection
+    from app.repositories.task_repository import tasks_collection
+
+    _bulk_accepted_pos(db, 40, start=386000, lines_per_po=2)
+    for i in range(40):
+        aid = str(386000 + i)
+        for j in range(2):
+            line = f"{aid}-L{j}"
+            for k in range(2):
+                _put_alloc(
+                    db,
+                    aid=aid,
+                    allocation_id=f"alloc:{line}:{k + 1}",
+                    qty=20,
+                    schedule_date=f"2026-11-{(k + 1):02d}",
+                    created_at=datetime(2026, 11, k + 1, 8, 0, tzinfo=timezone.utc),
+                    accurate_line_id=line,
+                )
+    # Pastikan indeks dan data siap.
+    assert allocations_collection(db).count_documents({"status": "active"}) == 160
+    t0 = time.perf_counter()
+    board = scheduling_service.build_accepted_schedule_board(db, page=1, page_size=25)
+    elapsed = time.perf_counter() - t0
+    assert board["kpi"]["print_line_count"] == 80
+    # 80 item × (2 alokasi + 1 sisa) = 240 baris tampilan.
+    assert board["total"] == 240
+    assert len(board["items"]) == 25
+    assert elapsed < 5.0
+    # Sanity: tidak ada scan cap yang memotong total.
+    page_last = scheduling_service.build_accepted_schedule_board(
+        db, page=board["total_pages"], page_size=25
+    )
+    assert page_last["kpi"]["print_line_count"] == 80
+    assert page_last["total"] == 240
+    assert tasks_collection(db).count_documents({"task_type": "cetak"}) == 0
