@@ -91,6 +91,16 @@ def get_branch(db: Database, code: str) -> dict[str, Any] | None:
     )
 
 
+def list_active_branches(db: Database) -> list[dict[str, Any]]:
+    """Cabang aktif untuk pemilihan scope modul (bukan Settings write)."""
+    require_org_master_indexes(db)
+    return list(
+        _coll(db, BRANCHES)
+        .find({"is_active": True}, {"_id": 0, "code": 1, "name": 1})
+        .sort("code", ASCENDING)
+    )
+
+
 def validate_branch_ids_for_assignment(
     db: Database, branch_ids: list[str] | None
 ) -> list[str]:

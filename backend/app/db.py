@@ -153,6 +153,9 @@ def ensure_indexes(db: Database | None = None) -> dict[str, list[str]]:
     # Maintenance/bootstrap only — request path tracking tetap verify-only.
     created["tracking_links"] = ensure_tracking_indexes(database)
 
+    from app.repositories.company_documents_repository import (
+        ensure_company_documents_indexes,
+    )
     from app.repositories.org_master_repository import ensure_org_master_indexes
     from app.repositories.paint_repository import ensure_paint_indexes
     from app.repositories.settings_role_repository import ensure_settings_role_indexes
@@ -162,6 +165,7 @@ def ensure_indexes(db: Database | None = None) -> dict[str, list[str]]:
     created["settings_roles"] = ensure_settings_role_indexes(database)
     created["org_masters"] = ensure_org_master_indexes(database)
     created["paint"] = ensure_paint_indexes(database)
+    created["company_documents"] = ensure_company_documents_indexes(database)
 
     return created
 

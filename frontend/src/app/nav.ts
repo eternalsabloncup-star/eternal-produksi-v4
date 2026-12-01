@@ -9,6 +9,7 @@ export type AppNavId =
   | "tasks"
   | "buffer-stock"
   | "paint"
+  | "documents"
   | "qc"
   | "delivery"
   | "reports"
@@ -167,6 +168,14 @@ export const APP_NAV: AppNavItem[] = [
     label: "Manajemen Cat",
     box: "#3F4A38",
     fg: "#C5D6A8",
+  },
+  {
+    id: "documents",
+    path: "/app/documents",
+    icon: "file-text",
+    label: "Dokumen Perusahaan",
+    box: "#3A4A52",
+    fg: "#A8C5D6",
   },
   {
     id: "delivery",

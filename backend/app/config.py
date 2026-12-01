@@ -133,6 +133,24 @@ class Settings(BaseSettings):
             "PAINT_ACCURATE_INBOUND_ENABLED",
         ),
     )
+    # M13 Dokumen Perusahaan — GridFS limits (bytes).
+    documents_max_upload_bytes: int = Field(
+        default=50 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "DOCUMENTS_MAX_UPLOAD_BYTES",
+            "V4_DOCUMENTS_MAX_UPLOAD_BYTES",
+        ),
+        ge=1024,
+        le=500 * 1024 * 1024,
+    )
+    documents_max_branch_bytes: int = Field(
+        default=5 * 1024 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "DOCUMENTS_MAX_BRANCH_BYTES",
+            "V4_DOCUMENTS_MAX_BRANCH_BYTES",
+        ),
+        ge=1024,
+    )
     # T5+: Selesai monitoring memakai checker fulfillment ketat.
     # Default OFF = membership Selesai mengikuti node status existing.
     strict_po_completion_enabled: bool = Field(
