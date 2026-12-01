@@ -10,7 +10,7 @@ import hashlib
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, BinaryIO
 
 import gridfs
 from bson import ObjectId
@@ -21,7 +21,10 @@ from pymongo.errors import DuplicateKeyError
 
 FOLDERS_COLLECTION = "company_folders"
 DOCUMENTS_COLLECTION = "company_documents"
+QUOTA_COLLECTION = "company_document_quota"
 GRIDFS_BUCKET = "company_docs"
+UPLOAD_CHUNK = 64 * 1024
+SNIFF_BYTES = 512
 
 _NAME_SAFE = re.compile(r"^[^\\/\x00-\x1f]{1,200}$")
 
@@ -90,6 +93,12 @@ REQUIRED_COMPANY_DOCUMENTS_INDEX_SPECS: list[dict[str, Any]] = [
         "name": "idx_company_document_checksum",
         "unique": False,
     },
+    {
+        "collection": QUOTA_COLLECTION,
+        "keys": [("branch_scope", ASCENDING)],
+        "name": "uniq_company_document_quota_branch",
+        "unique": True,
+    },
 ]
 
 
@@ -99,6 +108,10 @@ def folders_collection(db: Database) -> Collection:
 
 def documents_collection(db: Database) -> Collection:
     return db[DOCUMENTS_COLLECTION]
+
+
+def quota_collection(db: Database) -> Collection:
+    return db[QUOTA_COLLECTION]
 
 
 def ensure_company_documents_indexes(db: Database) -> list[str]:
@@ -266,6 +279,7 @@ def store_bytes(
     content_type: str,
     document_id: str,
 ) -> str:
+    """Legacy helper for small in-memory fixtures — prefer ``store_stream``."""
     require_company_documents_indexes(db)
     file_id = _bucket(db).put(
         content,
@@ -274,6 +288,57 @@ def store_bytes(
         document_id=document_id,
     )
     return str(file_id)
+
+
+def store_stream(
+    db: Database,
+    *,
+    stream: BinaryIO,
+    size_bytes: int,
+    filename: str,
+    content_type: str,
+    document_id: str,
+) -> tuple[str, str]:
+    """Stream seekable content into GridFS; returns (storage_key, sha256).
+
+    Does not load the full payload into a single contiguous bytes object.
+    """
+    require_company_documents_indexes(db)
+    if size_bytes <= 0:
+        raise ValueError("File kosong ditolak.")
+    stream.seek(0)
+    digest = hashlib.sha256()
+    gout = _bucket(db).new_file(
+        filename=filename,
+        contentType=content_type,
+        document_id=document_id,
+    )
+    written = 0
+    try:
+        while True:
+            chunk = stream.read(UPLOAD_CHUNK)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > size_bytes:
+                raise ValueError("Ukuran stream melebihi deklarasi.")
+            digest.update(chunk)
+            gout.write(chunk)
+        if written != size_bytes:
+            raise ValueError("Ukuran stream tidak konsisten.")
+        gout.close()
+    except Exception:
+        try:
+            gout.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if getattr(gout, "_id", None) is not None:
+                _bucket(db).delete(gout._id)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    return str(gout._id), digest.hexdigest()
 
 
 def delete_gridfs(db: Database, storage_key: str) -> None:
@@ -288,6 +353,7 @@ def open_stream(db: Database, storage_key: str) -> Any:
 
 
 def branch_used_bytes(db: Database, branch_scope: str) -> int:
+    """Committed usage from active documents (not reserved holds)."""
     require_company_documents_indexes(db)
     pipeline = [
         {
@@ -302,6 +368,114 @@ def branch_used_bytes(db: Database, branch_scope: str) -> int:
     if not rows:
         return 0
     return int(rows[0].get("total") or 0)
+
+
+def ensure_quota_row(db: Database, branch_scope: str) -> None:
+    require_company_documents_indexes(db)
+    try:
+        quota_collection(db).insert_one(
+            {
+                "branch_scope": branch_scope,
+                "committed_bytes": branch_used_bytes(db, branch_scope),
+                "reserved_bytes": 0,
+            }
+        )
+    except DuplicateKeyError:
+        pass
+
+
+def reserve_branch_quota(
+    db: Database,
+    *,
+    branch_scope: str,
+    size_bytes: int,
+    max_branch_bytes: int,
+) -> None:
+    """Atomic reservation — prevents concurrent uploads from overshooting quota."""
+    if size_bytes <= 0:
+        raise ValueError("Reservasi kuota membutuhkan ukuran positif.")
+    require_company_documents_indexes(db)
+    ensure_quota_row(db, branch_scope)
+    updated = quota_collection(db).find_one_and_update(
+        {
+            "branch_scope": branch_scope,
+            "$expr": {
+                "$lte": [
+                    {
+                        "$add": [
+                            "$committed_bytes",
+                            "$reserved_bytes",
+                            size_bytes,
+                        ]
+                    },
+                    max_branch_bytes,
+                ]
+            },
+        },
+        {"$inc": {"reserved_bytes": size_bytes}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated is None:
+        raise ValueError("Kuota penyimpanan cabang habis.")
+
+
+def commit_branch_quota(
+    db: Database, *, branch_scope: str, size_bytes: int
+) -> None:
+    require_company_documents_indexes(db)
+    quota_collection(db).update_one(
+        {"branch_scope": branch_scope},
+        {
+            "$inc": {
+                "committed_bytes": size_bytes,
+                "reserved_bytes": -size_bytes,
+            }
+        },
+    )
+
+
+def release_branch_quota(
+    db: Database, *, branch_scope: str, size_bytes: int
+) -> None:
+    """Release a reservation after failed upload — never touches committed."""
+    require_company_documents_indexes(db)
+    # Clamp at zero so double-release stays idempotent.
+    quota_collection(db).update_one(
+        {"branch_scope": branch_scope},
+        [
+            {
+                "$set": {
+                    "reserved_bytes": {
+                        "$max": [
+                            0,
+                            {"$subtract": ["$reserved_bytes", size_bytes]},
+                        ]
+                    }
+                }
+            }
+        ],
+    )
+
+
+def adjust_committed_quota(
+    db: Database, *, branch_scope: str, delta_bytes: int
+) -> None:
+    """Adjust committed usage on trash/restore without touching reservations."""
+    require_company_documents_indexes(db)
+    ensure_quota_row(db, branch_scope)
+    if delta_bytes == 0:
+        return
+    if delta_bytes > 0:
+        # Restore must not exceed max via committed alone — caller reserves first.
+        quota_collection(db).update_one(
+            {"branch_scope": branch_scope},
+            {"$inc": {"committed_bytes": delta_bytes}},
+        )
+        return
+    quota_collection(db).update_one(
+        {"branch_scope": branch_scope},
+        {"$inc": {"committed_bytes": delta_bytes}},
+    )
 
 
 def list_children(

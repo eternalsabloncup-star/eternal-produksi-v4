@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from io import BytesIO
+from typing import Any, BinaryIO
 
 from pymongo.database import Database
 
@@ -386,6 +388,16 @@ def trash_folder(
             {"trash_batch_id": batch}, {"folder_id": 1}
         )
     ]
+    to_trash = list(
+        docs.documents_collection(db).find(
+            {
+                "branch_scope": code,
+                "folder_id": {"$in": subtree_ids},
+                "deleted_at": None,
+            },
+            {"size_bytes": 1},
+        )
+    )
     docs.documents_collection(db).update_many(
         {
             "branch_scope": code,
@@ -402,6 +414,9 @@ def trash_folder(
             "$inc": {"version": 1},
         },
     )
+    freed = sum(int(r.get("size_bytes") or 0) for r in to_trash)
+    if freed:
+        docs.adjust_committed_quota(db, branch_scope=code, delta_bytes=-freed)
     _audit(
         db,
         action="documents.folder.trash",
@@ -431,6 +446,27 @@ def restore_folder(
     if updated is None:
         raise DocumentsConflictError("Restore folder gagal — bentrok atau versi berubah.")
     if batch:
+        restore_files = list(
+            docs.documents_collection(db).find(
+                {"trash_batch_id": batch, "deleted_at": {"$ne": None}},
+                {"size_bytes": 1},
+            )
+        )
+        restore_total = sum(int(r.get("size_bytes") or 0) for r in restore_files)
+        if restore_total:
+            settings = get_settings()
+            try:
+                docs.reserve_branch_quota(
+                    db,
+                    branch_scope=code,
+                    size_bytes=restore_total,
+                    max_branch_bytes=settings.documents_max_branch_bytes,
+                )
+            except ValueError as exc:
+                raise DocumentsValidationError(str(exc)) from exc
+            docs.commit_branch_quota(
+                db, branch_scope=code, size_bytes=restore_total
+            )
         docs.folders_collection(db).update_many(
             {"trash_batch_id": batch, "deleted_at": {"$ne": None}},
             {
@@ -469,15 +505,51 @@ def restore_folder(
     return docs.public_folder(updated)
 
 
+@dataclass
+class StagedUpload:
+    """Seekable staged upload — never requires full RAM contiguous buffer."""
+
+    filename: str
+    content_type: str | None
+    stream: BinaryIO
+    size_bytes: int
+    idempotency_key: str | None
+    head: bytes
+
+
+def _coerce_staged(
+    files: list[StagedUpload | tuple[str, str | None, bytes, str | None]],
+) -> list[StagedUpload]:
+    staged: list[StagedUpload] = []
+    for item in files:
+        if isinstance(item, StagedUpload):
+            staged.append(item)
+            continue
+        filename, content_type, content, idem_key = item
+        raw = content if isinstance(content, (bytes, bytearray)) else b""
+        bio = BytesIO(bytes(raw))
+        staged.append(
+            StagedUpload(
+                filename=filename,
+                content_type=content_type,
+                stream=bio,
+                size_bytes=len(raw),
+                idempotency_key=idem_key,
+                head=bytes(raw[: docs.SNIFF_BYTES]),
+            )
+        )
+    return staged
+
+
 def upload_files(
     db: Database,
     user: dict[str, Any],
     *,
     branch_id: str,
     folder_id: str | None,
-    files: list[tuple[str, str | None, bytes, str | None]],
+    files: list[StagedUpload | tuple[str, str | None, bytes, str | None]],
 ) -> list[dict[str, Any]]:
-    """files: list of (filename, content_type, content, idempotency_key)."""
+    """Upload one or more staged streams with atomic quota reservation."""
     require_documents_permission(user, PERM_DOCUMENTS_UPLOAD)
     code = assert_documents_branch(user, branch_id)
     _require_branch_exists(db, code)
@@ -486,24 +558,39 @@ def upload_files(
         if folder is None or folder.get("branch_scope") != code:
             raise DocumentsNotFoundError("Folder tidak ditemukan.")
     settings = get_settings()
+    staged = _coerce_staged(files)
+    if len(staged) > settings.documents_max_files_per_request:
+        raise DocumentsValidationError("Terlalu banyak file dalam satu permintaan.")
+    total_request = sum(s.size_bytes for s in staged)
+    if total_request > settings.documents_max_request_bytes:
+        raise DocumentsValidationError("Total unggahan melebihi batas permintaan.")
     actor = actor_email(user)
-    used = docs.branch_used_bytes(db, code)
     results: list[dict[str, Any]] = []
-    for filename, content_type, content, idem_key in files:
-        if not content:
+    for item in staged:
+        if item.size_bytes <= 0:
             raise DocumentsValidationError("File kosong ditolak.")
-        if len(content) > settings.documents_max_upload_bytes:
+        if item.size_bytes > settings.documents_max_upload_bytes:
             raise DocumentsValidationError("Ukuran file melebihi batas unggah.")
-        if used + len(content) > settings.documents_max_branch_bytes:
-            raise DocumentsValidationError("Kuota penyimpanan cabang habis.")
-        display = docs.sanitize_display_name(filename)
-        sniffed = docs.sniff_content_type(content, content_type)
+        display = docs.sanitize_display_name(item.filename)
+        sniffed = docs.sniff_content_type(item.head, item.content_type)
         document_id = docs.new_document_id()
         storage_key: str | None = None
+        reserved = False
         try:
-            storage_key = docs.store_bytes(
+            try:
+                docs.reserve_branch_quota(
+                    db,
+                    branch_scope=code,
+                    size_bytes=item.size_bytes,
+                    max_branch_bytes=settings.documents_max_branch_bytes,
+                )
+            except ValueError as exc:
+                raise DocumentsValidationError(str(exc)) from exc
+            reserved = True
+            storage_key, checksum = docs.store_stream(
                 db,
-                content=content,
+                stream=item.stream,
+                size_bytes=item.size_bytes,
                 filename=display,
                 content_type=sniffed,
                 document_id=document_id,
@@ -516,15 +603,15 @@ def upload_files(
                 "name_lower": display.lower(),
                 "original_filename": display,
                 "content_type": sniffed,
-                "declared_content_type": (content_type or "")[:120] or None,
+                "declared_content_type": (item.content_type or "")[:120] or None,
                 "extension": docs.extension_of(display),
-                "size_bytes": len(content),
+                "size_bytes": item.size_bytes,
                 "storage_key": storage_key,
-                "checksum": docs.sha256_bytes(content),
+                "checksum": checksum,
                 "branch_scope": code,
                 "uploaded_by": actor,
                 "updated_by": actor,
-                "idempotency_key": (idem_key or "").strip() or None,
+                "idempotency_key": (item.idempotency_key or "").strip() or None,
                 "version": 1,
                 "created_at": now,
                 "updated_at": now,
@@ -532,11 +619,18 @@ def upload_files(
                 "deleted_by": None,
             }
             saved = docs.insert_document_meta(db, meta)
+            docs.commit_branch_quota(
+                db, branch_scope=code, size_bytes=item.size_bytes
+            )
+            reserved = False
         except Exception:
             if storage_key:
                 docs.delete_gridfs(db, storage_key)
+            if reserved:
+                docs.release_branch_quota(
+                    db, branch_scope=code, size_bytes=item.size_bytes
+                )
             raise
-        used += len(content)
         _audit(
             db,
             action="documents.file.upload",
@@ -546,9 +640,9 @@ def upload_files(
                 "branch_scope": code,
                 "folder_id": folder_id,
                 "name": display,
-                "size_bytes": len(content),
+                "size_bytes": item.size_bytes,
                 "content_type": sniffed,
-                "checksum": meta["checksum"],
+                "checksum": checksum,
             },
         )
         results.append(saved)
@@ -644,11 +738,14 @@ def trash_file(
         raise DocumentsNotFoundError("Dokumen tidak ditemukan.")
     code = assert_documents_branch(user, doc["branch_scope"])
     actor = actor_email(user)
+    size = int(doc.get("size_bytes") or 0)
     updated = docs.soft_delete_document(
         db, document_id, actor=actor, expected_version=expected_version
     )
     if updated is None:
         raise DocumentsConflictError("Dokumen berubah — muat ulang lalu coba lagi.")
+    if size:
+        docs.adjust_committed_quota(db, branch_scope=code, delta_bytes=-size)
     _audit(
         db,
         action="documents.file.trash",
@@ -671,11 +768,30 @@ def restore_file(
         raise DocumentsNotFoundError("Dokumen di tempat sampah tidak ditemukan.")
     code = assert_documents_branch(user, doc["branch_scope"])
     actor = actor_email(user)
-    updated = docs.restore_document(
-        db, document_id, actor=actor, expected_version=expected_version
-    )
-    if updated is None:
-        raise DocumentsConflictError("Restore gagal — bentrok atau versi berubah.")
+    size = int(doc.get("size_bytes") or 0)
+    if size:
+        settings = get_settings()
+        try:
+            docs.reserve_branch_quota(
+                db,
+                branch_scope=code,
+                size_bytes=size,
+                max_branch_bytes=settings.documents_max_branch_bytes,
+            )
+        except ValueError as exc:
+            raise DocumentsValidationError(str(exc)) from exc
+    try:
+        updated = docs.restore_document(
+            db, document_id, actor=actor, expected_version=expected_version
+        )
+        if updated is None:
+            raise DocumentsConflictError("Restore gagal — bentrok atau versi berubah.")
+        if size:
+            docs.commit_branch_quota(db, branch_scope=code, size_bytes=size)
+    except Exception:
+        if size:
+            docs.release_branch_quota(db, branch_scope=code, size_bytes=size)
+        raise
     _audit(
         db,
         action="documents.file.restore",

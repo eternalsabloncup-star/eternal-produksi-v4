@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import urllib.parse
 from typing import Any
 
@@ -10,9 +11,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.auth.deps import AuthContext, require_csrf, require_session
+from app.config import get_settings
 from app.db import get_db
+from app.repositories import company_documents_repository as docs_repo
 from app.services import company_documents_service as svc
 from app.services.object_auth import ObjectAuthError
+
+_READ_CHUNK = 64 * 1024
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
@@ -189,6 +194,45 @@ def restore_folder(
         raise _handle(exc) from exc
 
 
+async def _spool_upload_file(
+    upload_file: UploadFile,
+    *,
+    max_file_bytes: int,
+    remaining_request_bytes: int,
+    spool_memory_bytes: int,
+) -> tuple[tempfile.SpooledTemporaryFile, int, bytes]:
+    """Chunked read into spool — reject early; never load full file in RAM."""
+    spool = tempfile.SpooledTemporaryFile(max_size=spool_memory_bytes)
+    total = 0
+    head = bytearray()
+    try:
+        while True:
+            chunk = await upload_file.read(_READ_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_file_bytes:
+                raise svc.DocumentsValidationError(
+                    "Ukuran file melebihi batas unggah."
+                )
+            if total > remaining_request_bytes:
+                raise svc.DocumentsValidationError(
+                    "Total unggahan melebihi batas permintaan."
+                )
+            if len(head) < docs_repo.SNIFF_BYTES:
+                need = docs_repo.SNIFF_BYTES - len(head)
+                head.extend(chunk[:need])
+            spool.write(chunk)
+        spool.seek(0)
+        return spool, total, bytes(head)
+    except Exception:
+        try:
+            spool.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
+
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 async def upload(
     branch_id: str = Form(...),
@@ -197,21 +241,38 @@ async def upload(
     files: list[UploadFile] = File(...),
     auth: AuthContext = Depends(require_csrf),
 ) -> dict[str, Any]:
-    packed: list[tuple[str, str | None, bytes, str | None]] = []
+    settings = get_settings()
+    if len(files) > settings.documents_max_files_per_request:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Terlalu banyak file dalam satu permintaan.",
+        )
+    staged: list[svc.StagedUpload] = []
+    spools: list[tempfile.SpooledTemporaryFile] = []
+    remaining = settings.documents_max_request_bytes
     try:
         for idx, upload_file in enumerate(files):
-            raw = await upload_file.read()
+            spool, size, head = await _spool_upload_file(
+                upload_file,
+                max_file_bytes=settings.documents_max_upload_bytes,
+                remaining_request_bytes=remaining,
+                spool_memory_bytes=settings.documents_upload_spool_memory_bytes,
+            )
+            spools.append(spool)
+            remaining -= size
             key = None
             if idempotency_key and len(files) == 1:
                 key = idempotency_key
             elif idempotency_key:
                 key = f"{idempotency_key}:{idx}"
-            packed.append(
-                (
-                    upload_file.filename or f"upload-{idx}",
-                    upload_file.content_type,
-                    raw,
-                    key,
+            staged.append(
+                svc.StagedUpload(
+                    filename=upload_file.filename or f"upload-{idx}",
+                    content_type=upload_file.content_type,
+                    stream=spool,
+                    size_bytes=size,
+                    idempotency_key=key,
+                    head=head,
                 )
             )
         items = svc.upload_files(
@@ -219,11 +280,17 @@ async def upload(
             auth.user,
             branch_id=branch_id,
             folder_id=folder_id or None,
-            files=packed,
+            files=staged,
         )
         return {"items": items}
     except Exception as exc:  # noqa: BLE001
         raise _handle(exc) from exc
+    finally:
+        for spool in spools:
+            try:
+                spool.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @router.get("/files/{document_id}")
