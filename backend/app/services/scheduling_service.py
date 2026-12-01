@@ -1154,7 +1154,10 @@ def _create_allocations_under_writer_lease(
     requested = sum(float(a.get("qty") or 0) for a in allocations)
     if requested <= 0:
         raise ScheduleQuantityError("Qty alokasi harus lebih besar dari nol.")
-    already = schedules.active_allocated_qty(db, accurate_line_id)
+    # Kapasitas item milik PO ini saja — jangan mencampur PO lain dengan line_id sama.
+    already = schedules.active_allocated_qty(
+        db, accurate_line_id, accurate_po_id=accurate_po_id
+    )
     if already + requested > qty_target:
         raise ScheduleQuantityError(
             f"Total alokasi {already + requested:g} melampaui Qty item line {qty_target:g}."
@@ -1230,6 +1233,19 @@ def _create_allocations_under_writer_lease(
     item_code = str(line.get("item_code") or "")
 
     def _write_allocations(session: Any) -> list[dict[str, Any]]:
+        # Guard line_id + recek kapasitas PO+line di dalam txn (tanpa migrasi indeks).
+        schedules.touch_line_guard(db, accurate_line_id, session=session)
+        live_already = schedules.active_allocated_qty(
+            db,
+            accurate_line_id,
+            accurate_po_id=accurate_po_id,
+            session=session,
+        )
+        if live_already + requested > qty_target:
+            raise ScheduleQuantityError(
+                f"Total alokasi {live_already + requested:g} melampaui "
+                f"Qty item line {qty_target:g}."
+            )
         out: list[dict[str, Any]] = []
         for item in pending:
             out.append(
@@ -1388,7 +1404,10 @@ def _mark_scheduling_task(
     if task is None:
         return
     allocated = schedules.active_allocated_qty(
-        db, accurate_line_id, session=session
+        db,
+        accurate_line_id,
+        accurate_po_id=accurate_po_id,
+        session=session,
     )
     target = float(task.get("qty_target") or 0)
     status = (
@@ -1461,9 +1480,15 @@ def _revise_allocation_qty_under_writer_lease(
         if alloc.get("status") == schedules.STATUS_RELEASED:
             raise ScheduleQuantityError("Alokasi tidak aktif tidak dapat direvisi.")
 
+    # Ownership otoritatif dari dokumen alokasi — jangan percaya PO dari klien.
     accurate_po_id = str(alloc["accurate_po_id"])
     line_id = str(alloc["accurate_line_id"])
     expected_qty = float(alloc["qty"])
+    po_accurate_id = str(po_doc.get("accurate_id") or "")
+    if not po_accurate_id or po_accurate_id != accurate_po_id:
+        raise LookupError(
+            f"Alokasi {allocation_id} tidak milik PO {po_accurate_id or '(kosong)'}."
+        )
 
     printed = printed_qty_for_allocation(
         db,
@@ -1486,7 +1511,12 @@ def _revise_allocation_qty_under_writer_lease(
 
     line = _line_from_po(po_doc, line_id)
     qty_target = float(line.get("qty") or 0)
-    others = schedules.active_allocated_qty(db, line_id) - expected_qty
+    others = (
+        schedules.active_allocated_qty(
+            db, line_id, accurate_po_id=accurate_po_id
+        )
+        - expected_qty
+    )
     if others < 0:
         others = 0.0
     if others + qty > qty_target:
@@ -1500,11 +1530,15 @@ def _revise_allocation_qty_under_writer_lease(
 
     def _operation(session: Any) -> dict[str, Any]:
         writer_fence.assert_valid(db, session=session)
-        # Serialize kapasitas line antar alokasi (bukan process-local lock).
+        # Guard tetap line_id: serialisasi konservatif tanpa migrasi indeks.
         schedules.touch_line_guard(db, line_id, session=session)
         live = schedules.get_allocation(db, allocation_id, session=session)
         if live is None:
             raise LookupError(f"Alokasi tidak ditemukan: {allocation_id}")
+        if str(live.get("accurate_po_id") or "") != accurate_po_id:
+            raise LookupError(
+                f"Alokasi {allocation_id} tidak milik PO {accurate_po_id}."
+            )
         if float(live["qty"]) != expected_qty:
             raise AllocationConcurrencyError(
                 "Alokasi berubah oleh proses lain — muat ulang lalu coba revisi lagi."
@@ -1516,7 +1550,10 @@ def _revise_allocation_qty_under_writer_lease(
             raise AllocationBelowConfirmedPrintError()
 
         total_others = (
-            schedules.active_allocated_qty(db, line_id, session=session) - expected_qty
+            schedules.active_allocated_qty(
+                db, line_id, accurate_po_id=accurate_po_id, session=session
+            )
+            - expected_qty
         )
         if total_others < 0:
             total_others = 0.0
@@ -1559,7 +1596,9 @@ def _revise_allocation_qty_under_writer_lease(
             if synced is None:
                 raise AllocationBelowConfirmedPrintError()
 
-        final_total = schedules.active_allocated_qty(db, line_id, session=session)
+        final_total = schedules.active_allocated_qty(
+            db, line_id, accurate_po_id=accurate_po_id, session=session
+        )
         if final_total > qty_target:
             raise ScheduleQuantityError(
                 f"Total alokasi {final_total:g} melampaui Qty item line {qty_target:g}."
@@ -1646,7 +1685,10 @@ def _scan_reschedule_under_writer_lease(
             continue
         line_id = str(line.get("accurate_line_id") or "")
         allocations = schedules.list_allocations(
-            db, accurate_line_id=line_id, include_released=True
+            db,
+            accurate_line_id=line_id,
+            accurate_po_id=accurate_po_id,
+            include_released=True,
         )
         stale = [a for a in allocations if str(a.get("schedule_date")) < today]
         if not stale:
