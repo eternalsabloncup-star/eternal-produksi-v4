@@ -82,9 +82,13 @@ def printed_qty_for_allocation(
 def printed_qty_for_line(
     db: Database, *, accurate_po_id: str, accurate_line_id: str
 ) -> float:
+    """Jumlah cetak ledger untuk pasangan PO+line, termasuk alokasi released."""
     total = 0.0
     for alloc in schedules.list_allocations(
-        db, accurate_line_id=accurate_line_id, include_released=True
+        db,
+        accurate_line_id=accurate_line_id,
+        accurate_po_id=accurate_po_id,
+        include_released=True,
     ):
         total += printed_qty_for_allocation(
             db,
@@ -991,12 +995,18 @@ def line_schedule_state(
 ) -> dict[str, Any]:
     accurate_po_id = str(po_doc.get("accurate_id") or "")
     line = _line_from_po(po_doc, accurate_line_id)
+    # Isolasi PO+line — jangan mencampur alokasi PO lain dengan line_id sama.
     allocations = schedules.list_allocations(
-        db, accurate_line_id=accurate_line_id, include_released=True
+        db,
+        accurate_line_id=accurate_line_id,
+        accurate_po_id=accurate_po_id,
+        include_released=True,
     )
     from app.repositories import settings_user_repository as users
 
-    allocated = schedules.active_allocated_qty(db, accurate_line_id)
+    allocated = schedules.active_allocated_qty(
+        db, accurate_line_id, accurate_po_id=accurate_po_id
+    )
     qty_target = float(line.get("qty") or 0)
     from app.services.production_service import screen_confirmed_qty
 

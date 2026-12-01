@@ -959,6 +959,149 @@ def test_board_kpi_ignores_operator_row_filter(db: Database) -> None:
     assert filtered["kpi"]["qty_allocated"] == 700
 
 
+def test_board_modal_parity_shared_line_id_across_pos(db: Database) -> None:
+    """Opsi B: line_id sama lintas PO tidak mencampur sisa, alokasi, atau cetak."""
+    from app.repositories.po_repository import get_by_accurate_id
+    from app.repositories.schedule_repository import update_allocation_qty
+
+    shared = "106318"
+    specs = (
+        ("POA", 1000.0, 500.0, "alloc-poa-shared"),
+        ("POB", 2000.0, 1000.0, "alloc-pob-shared"),
+    )
+    for aid, qty, alloc_qty, alloc_id in specs:
+        db["accurate_sales_orders"].insert_one(
+            {
+                "accurate_id": aid,
+                "po_no": f"PO/{aid}",
+                "origin": "accurate",
+                "updated_at": "2026-12-01T00:00:00Z",
+                "header": {
+                    "customer": f"Outlet {aid}",
+                    "items": [
+                        {
+                            "accurate_line_id": shared,
+                            "item_code": "CUP-0",
+                            "item_name": "Cup shared line",
+                            "qty": qty,
+                            "unit": "PCS",
+                            "process_kind": "Cetak",
+                            "color": "PUTIH",
+                        }
+                    ],
+                },
+                "operational": {
+                    "acceptance": {
+                        "status": ACCEPTANCE_ACCEPTED,
+                        "accepted_by": "kp@eternal.local",
+                    },
+                    "inbox_status": "PO Diterima",
+                },
+                "branch_id": "BR-A" if aid == "POA" else "BR-B",
+            }
+        )
+        _put_alloc(
+            db,
+            aid=aid,
+            allocation_id=alloc_id,
+            qty=alloc_qty,
+            schedule_date="2026-11-21",
+            created_at=datetime(2026, 11, 21, 8, 0, tzinfo=timezone.utc),
+            accurate_line_id=shared,
+        )
+
+    _confirm_print_alloc(
+        db,
+        accurate_po_id="POA",
+        accurate_line_id=shared,
+        allocation_id="alloc-poa-shared",
+        qty=120,
+    )
+    _confirm_print_alloc(
+        db,
+        accurate_po_id="POB",
+        accurate_line_id=shared,
+        allocation_id="alloc-pob-shared",
+        qty=80,
+    )
+
+    board = scheduling_service.build_accepted_schedule_board(db, page_size=20)
+    assert board["kpi"]["print_line_count"] == 2
+    assert board["kpi"]["total_qty_so"] == 3000.0
+    assert board["kpi"]["qty_allocated"] == 1500.0
+    assert board["kpi"]["qty_printed"] == 200.0
+
+    for aid, expect_rem, expect_alloc, expect_print, alloc_id in (
+        ("POA", 500.0, 500.0, 120.0, "alloc-poa-shared"),
+        ("POB", 1000.0, 1000.0, 80.0, "alloc-pob-shared"),
+    ):
+        rows = [r for r in board["items"] if r["accurate_po_id"] == aid]
+        rem = next(r for r in rows if r["row_kind"] == "remainder")
+        alloc_row = next(r for r in rows if r["row_kind"] == "allocation")
+        state = scheduling_service.line_schedule_state(
+            db, get_by_accurate_id(db, aid), shared
+        )
+        assert rem["display_qty_unallocated"] == expect_rem
+        assert state["qty_unallocated"] == expect_rem
+        assert rem["display_qty_unallocated"] == state["qty_unallocated"]
+        assert state["qty_allocated"] == expect_alloc
+        assert alloc_row["display_qty_allocated"] == expect_alloc
+        assert alloc_row["display_qty_printed"] == expect_print
+        assert state["qty_printed"] == expect_print
+        assert [a["allocation_id"] for a in state["allocations"]] == [alloc_id]
+        assert all(a["accurate_po_id"] == aid for a in state["allocations"])
+
+    update_allocation_qty(
+        db,
+        allocation_id="alloc-poa-shared",
+        qty=400,
+        actor_email="test",
+        reason="revisi isolasi PO",
+    )
+    after = scheduling_service.build_accepted_schedule_board(db, page_size=20)
+    state_a = scheduling_service.line_schedule_state(
+        db, get_by_accurate_id(db, "POA"), shared
+    )
+    state_b = scheduling_service.line_schedule_state(
+        db, get_by_accurate_id(db, "POB"), shared
+    )
+    rem_a = next(
+        r
+        for r in after["items"]
+        if r["accurate_po_id"] == "POA" and r["row_kind"] == "remainder"
+    )
+    assert rem_a["display_qty_unallocated"] == state_a["qty_unallocated"] == 600.0
+    assert state_b["qty_unallocated"] == 1000.0
+    assert state_b["qty_allocated"] == 1000.0
+    assert [a["allocation_id"] for a in state_b["allocations"]] == ["alloc-pob-shared"]
+
+    update_allocation_qty(
+        db,
+        allocation_id="alloc-poa-shared",
+        qty=0,
+        actor_email="test",
+        reason="lepas POA",
+    )
+    released = scheduling_service.build_accepted_schedule_board(db, page_size=20)
+    state_rel = scheduling_service.line_schedule_state(
+        db, get_by_accurate_id(db, "POA"), shared
+    )
+    rem_rel = next(
+        r
+        for r in released["items"]
+        if r["accurate_po_id"] == "POA" and r["row_kind"] == "remainder"
+    )
+    assert "alloc-poa-shared" not in {
+        r["board_allocation_id"] for r in released["items"] if r["row_kind"] == "allocation"
+    }
+    assert rem_rel["display_qty_unallocated"] == state_rel["qty_unallocated"] == 1000.0
+    assert rem_rel["display_qty_printed"] == state_rel["qty_printed"] == 120.0
+    assert any(
+        a["allocation_id"] == "alloc-poa-shared" and a["status"] == "released"
+        for a in state_rel["allocations"]
+    )
+
+
 def test_board_expand_query_budget(db: Database) -> None:
     """Expand tidak menambah N+1: satu query alokasi + satu agregasi cetak."""
     import time
