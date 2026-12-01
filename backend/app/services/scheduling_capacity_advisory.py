@@ -34,14 +34,19 @@ def line_reservation_snapshot(
     *,
     accurate_line_id: str,
     qty_target: float,
+    accurate_po_id: str | None = None,
 ) -> dict[str, Any]:
-    """Authoritative line-qty reservation (existing schedule SoT).
+    """Authoritative PO+line qty reservation (existing schedule SoT).
 
     Units: pcs on one PO item line. Released/cancelled allocations are excluded
     via status=active only. This is the pre-existing scheduling validation —
-    not a new M8.3 restriction.
+    not a new M8.3 restriction. Machine/day aggregation stays elsewhere.
     """
-    reserved = float(schedules.active_allocated_qty(db, accurate_line_id))
+    reserved = float(
+        schedules.active_allocated_qty(
+            db, accurate_line_id, accurate_po_id=accurate_po_id
+        )
+    )
     target = float(qty_target or 0)
     remaining = max(target - reserved, 0.0)
     utilization = (reserved / target) if target > 0 else None
@@ -53,10 +58,14 @@ def line_reservation_snapshot(
         "remaining_capacity": remaining,
         "projected_utilization": utilization,
         "enforcement_active": True,
-        "authority": "production_allocations.status=active + line qty",
+        "authority": "production_allocations.status=active + PO+line qty",
+        "accurate_po_id": (
+            str(accurate_po_id).strip() if accurate_po_id else None
+        ),
         "notes": [
             "Line reservation already enforced by scheduling_service.create_allocations.",
             "Released allocations are excluded from reserved_capacity.",
+            "Reservation is scoped to accurate_po_id + accurate_line_id when PO is known.",
         ],
     }
 
@@ -306,10 +315,20 @@ def build_capacity_advisory(
     allowed_branch_codes: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Composite read-only advisory for M8.3 UI / ops review."""
+    seller = None
+    po_id: str | None = None
+    if po_doc is not None:
+        header = po_doc.get("header") if isinstance(po_doc.get("header"), dict) else {}
+        seller = str(header.get("seller") or "").strip() or None
+        po_id = str(po_doc.get("accurate_id") or "").strip() or None
+
     line_snap: dict[str, Any] | None = None
     if accurate_line_id and qty_target is not None:
         line_snap = line_reservation_snapshot(
-            db, accurate_line_id=accurate_line_id, qty_target=qty_target
+            db,
+            accurate_line_id=accurate_line_id,
+            qty_target=qty_target,
+            accurate_po_id=po_id,
         )
         if requested_qty is not None:
             line_snap = {
@@ -320,11 +339,6 @@ def build_capacity_advisory(
                     > float(line_snap["qty_target"])
                 ),
             }
-
-    seller = None
-    if po_doc is not None:
-        header = po_doc.get("header") if isinstance(po_doc.get("header"), dict) else {}
-        seller = str(header.get("seller") or "").strip() or None
 
     machine = machine_capacity_snapshot(
         db,

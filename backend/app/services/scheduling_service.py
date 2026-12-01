@@ -82,9 +82,13 @@ def printed_qty_for_allocation(
 def printed_qty_for_line(
     db: Database, *, accurate_po_id: str, accurate_line_id: str
 ) -> float:
+    """Jumlah cetak ledger untuk pasangan PO+line, termasuk alokasi released."""
     total = 0.0
     for alloc in schedules.list_allocations(
-        db, accurate_line_id=accurate_line_id, include_released=True
+        db,
+        accurate_line_id=accurate_line_id,
+        accurate_po_id=accurate_po_id,
+        include_released=True,
     ):
         total += printed_qty_for_allocation(
             db,
@@ -373,6 +377,396 @@ def _facets_from_light_rows(rows: list[dict[str, Any]]) -> dict[str, list[str]]:
     }
 
 
+def _created_sort_token(value: Any) -> str:
+    """Token urutan created_at. Revisi qty tidak mengubah token ini."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return str(value or "")
+
+
+def _load_active_allocs_for_pairs(
+    db: Database, light_rows: list[dict[str, Any]]
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Satu query alokasi aktif untuk pasangan PO+line yang sudah teridentifikasi."""
+    from app.repositories.schedule_repository import (
+        STATUS_ACTIVE,
+        allocations_collection,
+    )
+
+    pair_keys = {
+        (str(r["accurate_po_id"]), str(r["accurate_line_id"])) for r in light_rows
+    }
+    if not pair_keys:
+        return {}
+    po_ids = list({po for po, _line in pair_keys})
+    line_ids = list({line for _po, line in pair_keys})
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for doc in allocations_collection(db).find(
+        {
+            "status": STATUS_ACTIVE,
+            "accurate_po_id": {"$in": po_ids},
+            "accurate_line_id": {"$in": line_ids},
+        },
+        {"_id": 0},
+    ):
+        key = (str(doc.get("accurate_po_id") or ""), str(doc.get("accurate_line_id") or ""))
+        if key not in pair_keys:
+            continue
+        grouped.setdefault(key, []).append(doc)
+    return grouped
+
+
+def _active_operator_labels(db: Database, emails: set[str]) -> dict[str, str]:
+    """Satu lookup Master untuk label operator aktif. Email lain → tidak ada label."""
+    from app.db import users_collection
+    from app.domain.operational import normalize_operational_role
+    from app.models.user import normalize_email
+    from app.repositories.settings_user_repository import operator_display_label
+
+    needles: list[str] = []
+    seen: set[str] = set()
+    for raw in emails:
+        email_n = normalize_email(str(raw or ""))
+        if not email_n or email_n in seen:
+            continue
+        seen.add(email_n)
+        needles.append(email_n)
+    if not needles:
+        return {}
+    labels: dict[str, str] = {}
+    for doc in users_collection(db).find(
+        {"email_normalized": {"$in": needles}},
+        {
+            "email_normalized": 1,
+            "display_name": 1,
+            "is_active": 1,
+            "operational_role": 1,
+        },
+    ):
+        if not bool(doc.get("is_active", False)):
+            continue
+        if normalize_operational_role(
+            str(doc.get("operational_role"))
+            if doc.get("operational_role") is not None
+            else None
+        ) != "operator":
+            continue
+        email_n = str(doc.get("email_normalized") or "").strip()
+        if not email_n:
+            continue
+        labels[email_n] = operator_display_label(doc.get("display_name"), email_n)
+    return labels
+
+
+def _operator_cell(email: str, labels: dict[str, str]) -> str:
+    from app.models.user import normalize_email
+    from app.repositories.settings_user_repository import USER_NAME_UNAVAILABLE
+
+    email_n = normalize_email(str(email or ""))
+    label = labels.get(email_n) or ""
+    return label if label else USER_NAME_UNAVAILABLE
+
+
+def _light_identity(light: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "accurate_po_id": str(light.get("accurate_po_id") or ""),
+        "accurate_line_id": str(light.get("accurate_line_id") or ""),
+        "qty_target": float(light.get("qty_target") or 0),
+        "updated_at": light.get("updated_at"),
+        "po_no": light.get("po_no") or "",
+        "outlet_name": light.get("outlet_name") or "",
+        "paint_color": light.get("paint_color") or "",
+        "item_name": light.get("item_name") or "",
+        "ship_dates": list(light.get("ship_dates") or []),
+    }
+
+
+def _printed_qty_maps(
+    db: Database, light_rows: list[dict[str, Any]]
+) -> tuple[dict[str, float], dict[tuple[str, str], float]]:
+    """Qty cetak ledger per allocation_id dan per pasangan PO+line — satu agregasi."""
+    from app.repositories.task_repository import tasks_collection
+
+    pair_keys = {
+        (str(r["accurate_po_id"]), str(r["accurate_line_id"])) for r in light_rows
+    }
+    if not pair_keys:
+        return {}, {}
+    po_ids = list({po for po, _line in pair_keys})
+    line_ids = list({line for _po, line in pair_keys})
+    by_alloc: dict[str, float] = {}
+    by_pair: dict[tuple[str, str], float] = {}
+    for row in tasks_collection(db).aggregate(
+        [
+            {
+                "$match": {
+                    "task_type": "cetak",
+                    "ref.accurate_po_id": {"$in": po_ids},
+                    "ref.accurate_line_id": {"$in": line_ids},
+                }
+            },
+            {
+                "$group": {
+                    "_id": {
+                        "po": "$ref.accurate_po_id",
+                        "line": "$ref.accurate_line_id",
+                        "alloc": "$ref.allocation_id",
+                    },
+                    "total": {"$sum": "$qty_confirmed"},
+                }
+            },
+        ]
+    ):
+        key_doc = row.get("_id") if isinstance(row.get("_id"), dict) else {}
+        po_k = str(key_doc.get("po") or "")
+        line_k = str(key_doc.get("line") or "")
+        pair = (po_k, line_k)
+        if pair not in pair_keys:
+            continue
+        printed = float(row.get("total") or 0)
+        aid = str(key_doc.get("alloc") or "")
+        if aid:
+            by_alloc[aid] = by_alloc.get(aid, 0.0) + printed
+        by_pair[pair] = by_pair.get(pair, 0.0) + printed
+    return by_alloc, by_pair
+
+
+def _expand_board_rows(
+    light_rows: list[dict[str, Any]],
+    allocs_by_pair: dict[tuple[str, str], list[dict[str, Any]]],
+    labels: dict[str, str],
+    *,
+    printed_by_alloc: dict[str, float] | None = None,
+    printed_by_pair: dict[tuple[str, str], float] | None = None,
+) -> list[dict[str, Any]]:
+    """Satu alokasi aktif = satu baris. Sisa qty = satu baris remainder.
+
+    Qty cetak diisi sebelum sort/pagination dari ledger batch, sama sumbernya
+    dengan printed_qty_for_allocation / printed_qty_for_line.
+    """
+    printed_by_alloc = printed_by_alloc or {}
+    printed_by_pair = printed_by_pair or {}
+    rows: list[dict[str, Any]] = []
+    for light in light_rows:
+        ident = _light_identity(light)
+        key = (ident["accurate_po_id"], ident["accurate_line_id"])
+        allocs = list(allocs_by_pair.get(key) or [])
+        target = float(ident["qty_target"] or 0)
+        # Sama semantik qty_unallocated: qty_target - jumlah qty alokasi aktif.
+        allocated = sum(float(a.get("qty") or 0) for a in allocs)
+        remaining = max(target - allocated, 0.0)
+        active_printed = 0.0
+        for alloc in allocs:
+            aid = str(alloc.get("allocation_id") or "")
+            schedule_date = str(alloc.get("schedule_date") or "").strip()
+            if len(schedule_date) >= 10:
+                schedule_date = schedule_date[:10]
+            printed = float(printed_by_alloc.get(aid) or 0)
+            active_printed += printed
+            rows.append(
+                {
+                    **ident,
+                    "row_kind": "allocation",
+                    "row_key": aid,
+                    "board_allocation_id": aid,
+                    "schedule_date": schedule_date,
+                    "created_at": alloc.get("created_at"),
+                    "display_qty_allocated": float(alloc.get("qty") or 0),
+                    "display_qty_unallocated": 0.0,
+                    "display_qty_printed": printed,
+                    "display_operator": _operator_cell(
+                        str(alloc.get("operator_email") or ""), labels
+                    ),
+                }
+            )
+        if not allocs or remaining > 0:
+            line_printed = float(printed_by_pair.get(key) or 0)
+            rows.append(
+                {
+                    **ident,
+                    "row_kind": "remainder",
+                    "row_key": f"{ident['accurate_po_id']}:{ident['accurate_line_id']}:remainder",
+                    "board_allocation_id": None,
+                    "schedule_date": "",
+                    "created_at": None,
+                    "display_qty_allocated": 0.0,
+                    "display_qty_unallocated": remaining,
+                    "display_qty_printed": max(line_printed - active_printed, 0.0),
+                    "display_operator": "",
+                }
+            )
+    return rows
+
+
+def _split_board_filters(
+    column_filters: dict[str, list[str] | None] | None,
+) -> tuple[dict[str, list[str] | None] | None, dict[str, list[str] | None] | None]:
+    if not column_filters:
+        return None, None
+    item_keys = {
+        "outletName",
+        "paintColor",
+        "poNo",
+        "itemName",
+        "lineId",
+        "shipDates",
+    }
+    row_keys = {"operators", "scheduleDates"}
+    item = {k: v for k, v in column_filters.items() if k in item_keys}
+    row = {k: v for k, v in column_filters.items() if k in row_keys}
+    return (item or None), (row or None)
+
+
+def _apply_display_row_filters(
+    rows: list[dict[str, Any]],
+    column_filters: dict[str, list[str] | None] | None,
+) -> list[dict[str, Any]]:
+    if not column_filters:
+        return rows
+    out = rows
+    for col_id, selected in column_filters.items():
+        if selected is None:
+            continue
+        wanted = {str(v) for v in selected}
+        if col_id == "operators":
+            out = [r for r in out if str(r.get("display_operator") or "") in wanted]
+        elif col_id == "scheduleDates":
+            out = [r for r in out if str(r.get("schedule_date") or "") in wanted]
+    return out
+
+
+def _sort_board_rows_default(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Tanggal jadwal terbaru di atas. Baris tanpa tanggal di bawah."""
+    dated = [r for r in rows if str(r.get("schedule_date") or "").strip()]
+    undated = [r for r in rows if not str(r.get("schedule_date") or "").strip()]
+    dated.sort(
+        key=lambda r: (
+            str(r.get("schedule_date") or ""),
+            _created_sort_token(r.get("created_at")),
+            str(r.get("board_allocation_id") or ""),
+        ),
+        reverse=True,
+    )
+    undated.sort(
+        key=lambda r: (
+            str(r.get("updated_at") or ""),
+            str(r.get("accurate_po_id") or ""),
+            str(r.get("accurate_line_id") or ""),
+        ),
+        reverse=True,
+    )
+    return dated + undated
+
+
+def _sort_display_rows(
+    rows: list[dict[str, Any]],
+    *,
+    sort_by: str,
+    sort_dir: str | None,
+) -> list[dict[str, Any]]:
+    from app.services.display_enrichment import _calendar_sort_key
+
+    direction = (sort_dir or "desc").lower()
+    reverse = direction != "asc"
+    field_map = {
+        "updated_at": "updated_at",
+        "poNo": "po_no",
+        "outletName": "outlet_name",
+        "paintColor": "paint_color",
+        "itemName": "item_name",
+        "lineId": "accurate_line_id",
+        "qtyTarget": "qty_target",
+        "shipDates": "ship_dates",
+        "qtyAllocated": "display_qty_allocated",
+        "qtyUnallocated": "display_qty_unallocated",
+        "qtyPrinted": "display_qty_printed",
+        "operators": "display_operator",
+        "scheduleDates": "schedule_date",
+    }
+    key_field = field_map.get(sort_by, "updated_at")
+    numeric = {
+        "qty_target",
+        "display_qty_allocated",
+        "display_qty_unallocated",
+        "display_qty_printed",
+    }
+
+    def sort_key(row: dict[str, Any]) -> tuple:
+        if key_field == "ship_dates":
+            dates = row.get("ship_dates") or []
+            first = str(dates[0]) if dates else ""
+            return (
+                _calendar_sort_key(first),
+                str(row.get("row_key") or ""),
+            )
+        if key_field == "schedule_date":
+            return (
+                _calendar_sort_key(str(row.get("schedule_date") or "")),
+                str(row.get("row_key") or ""),
+            )
+        if key_field in numeric:
+            return (
+                float(row.get(key_field) or 0),
+                str(row.get("row_key") or ""),
+            )
+        return (
+            str(row.get(key_field) or ""),
+            str(row.get("row_key") or ""),
+        )
+
+    return sorted(rows, key=sort_key, reverse=reverse)
+
+
+def _overlay_board_row(
+    state: dict[str, Any], skeleton: dict[str, Any]
+) -> dict[str, Any]:
+    """Baris tampilan di atas state item yang sama untuk modal."""
+    from app.repositories.schedule_repository import STATUS_ACTIVE
+    from app.repositories.settings_user_repository import USER_NAME_UNAVAILABLE
+
+    item = dict(state)
+    item["row_kind"] = skeleton["row_kind"]
+    item["row_key"] = skeleton["row_key"]
+    item["board_allocation_id"] = skeleton["board_allocation_id"]
+    item["display_qty_allocated"] = float(skeleton["display_qty_allocated"])
+    item["display_qty_unallocated"] = float(skeleton["display_qty_unallocated"])
+    item["display_schedule_date"] = str(skeleton.get("schedule_date") or "")
+    item["display_operator"] = str(skeleton.get("display_operator") or "")
+    # Qty cetak sudah diisi sebelum sort; overlay hanya menyelaraskan label modal.
+    item["display_qty_printed"] = float(skeleton.get("display_qty_printed") or 0)
+    allocations = list(state.get("allocations") or [])
+    if skeleton["row_kind"] == "allocation":
+        aid = str(skeleton.get("board_allocation_id") or "")
+        alloc = next(
+            (a for a in allocations if str(a.get("allocation_id") or "") == aid),
+            None,
+        )
+        if alloc is not None:
+            # Sumber ledger halaman: printed_qty_for_allocation pada state.
+            item["display_qty_printed"] = float(alloc.get("qty_printed") or 0)
+            name = str(alloc.get("operator_display_name") or "").strip()
+            item["display_operator"] = name or USER_NAME_UNAVAILABLE
+            schedule_date = str(alloc.get("schedule_date") or "").strip()
+            item["display_schedule_date"] = (
+                schedule_date[:10] if len(schedule_date) >= 10 else schedule_date
+            )
+    else:
+        active_printed = sum(
+            float(a.get("qty_printed") or 0)
+            for a in allocations
+            if a.get("status") == STATUS_ACTIVE
+        )
+        line_printed = float(state.get("qty_printed") or 0)
+        item["display_qty_printed"] = max(line_printed - active_printed, 0.0)
+        item["display_operator"] = ""
+        item["display_schedule_date"] = ""
+        item["display_qty_allocated"] = 0.0
+        item["display_qty_unallocated"] = float(skeleton["display_qty_unallocated"])
+    return item
+
+
 def build_accepted_schedule_board(
     db: Database,
     *,
@@ -479,10 +873,57 @@ def build_accepted_schedule_board(
 
     # Checklist header dari scope q (sebelum filter kolom) agar opsi tidak hilang.
     facets = _facets_from_light_rows(light_rows)
-    filtered = _apply_column_filters(light_rows, column_filters)
-    sorted_rows = _sort_light_rows(
-        filtered, sort_by=sort_by or "updated_at", sort_dir=sort_dir or "desc"
+    allocs_by_pair = _load_active_allocs_for_pairs(db, light_rows)
+    printed_by_alloc, printed_by_pair = _printed_qty_maps(db, light_rows)
+    operator_emails = {
+        str(alloc.get("operator_email") or "")
+        for allocs in allocs_by_pair.values()
+        for alloc in allocs
+    }
+    operator_labels = _active_operator_labels(db, operator_emails)
+    expanded_for_facets = _expand_board_rows(
+        light_rows,
+        allocs_by_pair,
+        operator_labels,
+        printed_by_alloc=printed_by_alloc,
+        printed_by_pair=printed_by_pair,
     )
+    facets["operators"] = sorted(
+        {
+            str(r.get("display_operator") or "")
+            for r in expanded_for_facets
+            if str(r.get("display_operator") or "")
+        }
+    )
+    facets["scheduleDates"] = sorted(
+        {
+            str(r.get("schedule_date") or "")
+            for r in expanded_for_facets
+            if str(r.get("schedule_date") or "")
+        }
+    )
+
+    item_filters, row_filters = _split_board_filters(column_filters)
+    filtered = _apply_column_filters(light_rows, item_filters)
+    # KPI tetap grain item setelah filter item. Filter operator/tanggal hanya
+    # memotong baris tampilan — tidak mendefinisikan ulang KPI per alokasi.
+    kpi = _board_kpi_from_light_rows(db, filtered)
+    display_rows = _expand_board_rows(
+        filtered,
+        allocs_by_pair,
+        operator_labels,
+        printed_by_alloc=printed_by_alloc,
+        printed_by_pair=printed_by_pair,
+    )
+    display_rows = _apply_display_row_filters(display_rows, row_filters)
+    if sort_by:
+        sorted_rows = _sort_display_rows(
+            display_rows, sort_by=sort_by, sort_dir=sort_dir or "desc"
+        )
+        reported_sort = sort_by
+    else:
+        sorted_rows = _sort_board_rows_default(display_rows)
+        reported_sort = "schedule_date"
 
     total_rows = len(sorted_rows)
     total_pages = max(1, (total_rows + page_size - 1) // page_size) if total_rows else 1
@@ -492,8 +933,6 @@ def build_accepted_schedule_board(
         page_keys = []
     elif page > total_pages:
         page_keys = []
-
-    kpi = _board_kpi_from_light_rows(db, sorted_rows)
 
     page_po_ids = list(dict.fromkeys(str(r["accurate_po_id"]) for r in page_keys))
     po_by_id: dict[str, dict[str, Any]] = {}
@@ -506,22 +945,28 @@ def build_accepted_schedule_board(
         notes = list_active_delivery_notes_for_po(db, po_id)
         dates_by_po[po_id] = ship_dates_by_line_id(notes)
 
+    line_states: dict[tuple[str, str], dict[str, Any] | None] = {}
     items: list[dict[str, Any]] = []
     for key in page_keys:
         po_id = str(key["accurate_po_id"])
         line_id = str(key["accurate_line_id"])
-        po_doc = po_by_id.get(po_id)
-        if po_doc is None:
+        pair = (po_id, line_id)
+        if pair not in line_states:
+            po_doc = po_by_id.get(po_id)
+            if po_doc is None:
+                line_states[pair] = None
+            else:
+                line_states[pair] = line_schedule_state(
+                    db,
+                    po_doc,
+                    line_id,
+                    outlet_name=outlet_name_from_po(po_doc),
+                    ship_dates=dates_by_po.get(po_id, {}).get(line_id, []),
+                )
+        state = line_states[pair]
+        if state is None:
             continue
-        items.append(
-            line_schedule_state(
-                db,
-                po_doc,
-                line_id,
-                outlet_name=outlet_name_from_po(po_doc),
-                ship_dates=dates_by_po.get(po_id, {}).get(line_id, []),
-            )
-        )
+        items.append(_overlay_board_row(state, key))
 
     return {
         "items": items,
@@ -530,12 +975,12 @@ def build_accepted_schedule_board(
         "page": page,
         "pageSize": page_size,
         "total_pages": total_pages,
-        "po_count": len({str(r["accurate_po_id"]) for r in sorted_rows}),
+        "po_count": len({str(r["accurate_po_id"]) for r in filtered}),
         "accepted_only": True,
         "source": "mongodb",
         "kpi": kpi,
         "filter_facets": facets,
-        "sort_by": sort_by or "updated_at",
+        "sort_by": reported_sort,
         "sort_dir": (sort_dir or "desc").lower(),
     }
 
@@ -550,12 +995,18 @@ def line_schedule_state(
 ) -> dict[str, Any]:
     accurate_po_id = str(po_doc.get("accurate_id") or "")
     line = _line_from_po(po_doc, accurate_line_id)
+    # Isolasi PO+line — jangan mencampur alokasi PO lain dengan line_id sama.
     allocations = schedules.list_allocations(
-        db, accurate_line_id=accurate_line_id, include_released=True
+        db,
+        accurate_line_id=accurate_line_id,
+        accurate_po_id=accurate_po_id,
+        include_released=True,
     )
     from app.repositories import settings_user_repository as users
 
-    allocated = schedules.active_allocated_qty(db, accurate_line_id)
+    allocated = schedules.active_allocated_qty(
+        db, accurate_line_id, accurate_po_id=accurate_po_id
+    )
     qty_target = float(line.get("qty") or 0)
     from app.services.production_service import screen_confirmed_qty
 
@@ -703,7 +1154,10 @@ def _create_allocations_under_writer_lease(
     requested = sum(float(a.get("qty") or 0) for a in allocations)
     if requested <= 0:
         raise ScheduleQuantityError("Qty alokasi harus lebih besar dari nol.")
-    already = schedules.active_allocated_qty(db, accurate_line_id)
+    # Kapasitas item milik PO ini saja — jangan mencampur PO lain dengan line_id sama.
+    already = schedules.active_allocated_qty(
+        db, accurate_line_id, accurate_po_id=accurate_po_id
+    )
     if already + requested > qty_target:
         raise ScheduleQuantityError(
             f"Total alokasi {already + requested:g} melampaui Qty item line {qty_target:g}."
@@ -779,6 +1233,19 @@ def _create_allocations_under_writer_lease(
     item_code = str(line.get("item_code") or "")
 
     def _write_allocations(session: Any) -> list[dict[str, Any]]:
+        # Guard line_id + recek kapasitas PO+line di dalam txn (tanpa migrasi indeks).
+        schedules.touch_line_guard(db, accurate_line_id, session=session)
+        live_already = schedules.active_allocated_qty(
+            db,
+            accurate_line_id,
+            accurate_po_id=accurate_po_id,
+            session=session,
+        )
+        if live_already + requested > qty_target:
+            raise ScheduleQuantityError(
+                f"Total alokasi {live_already + requested:g} melampaui "
+                f"Qty item line {qty_target:g}."
+            )
         out: list[dict[str, Any]] = []
         for item in pending:
             out.append(
@@ -937,7 +1404,10 @@ def _mark_scheduling_task(
     if task is None:
         return
     allocated = schedules.active_allocated_qty(
-        db, accurate_line_id, session=session
+        db,
+        accurate_line_id,
+        accurate_po_id=accurate_po_id,
+        session=session,
     )
     target = float(task.get("qty_target") or 0)
     status = (
@@ -1010,9 +1480,15 @@ def _revise_allocation_qty_under_writer_lease(
         if alloc.get("status") == schedules.STATUS_RELEASED:
             raise ScheduleQuantityError("Alokasi tidak aktif tidak dapat direvisi.")
 
+    # Ownership otoritatif dari dokumen alokasi — jangan percaya PO dari klien.
     accurate_po_id = str(alloc["accurate_po_id"])
     line_id = str(alloc["accurate_line_id"])
     expected_qty = float(alloc["qty"])
+    po_accurate_id = str(po_doc.get("accurate_id") or "")
+    if not po_accurate_id or po_accurate_id != accurate_po_id:
+        raise LookupError(
+            f"Alokasi {allocation_id} tidak milik PO {po_accurate_id or '(kosong)'}."
+        )
 
     printed = printed_qty_for_allocation(
         db,
@@ -1035,7 +1511,12 @@ def _revise_allocation_qty_under_writer_lease(
 
     line = _line_from_po(po_doc, line_id)
     qty_target = float(line.get("qty") or 0)
-    others = schedules.active_allocated_qty(db, line_id) - expected_qty
+    others = (
+        schedules.active_allocated_qty(
+            db, line_id, accurate_po_id=accurate_po_id
+        )
+        - expected_qty
+    )
     if others < 0:
         others = 0.0
     if others + qty > qty_target:
@@ -1049,11 +1530,15 @@ def _revise_allocation_qty_under_writer_lease(
 
     def _operation(session: Any) -> dict[str, Any]:
         writer_fence.assert_valid(db, session=session)
-        # Serialize kapasitas line antar alokasi (bukan process-local lock).
+        # Guard tetap line_id: serialisasi konservatif tanpa migrasi indeks.
         schedules.touch_line_guard(db, line_id, session=session)
         live = schedules.get_allocation(db, allocation_id, session=session)
         if live is None:
             raise LookupError(f"Alokasi tidak ditemukan: {allocation_id}")
+        if str(live.get("accurate_po_id") or "") != accurate_po_id:
+            raise LookupError(
+                f"Alokasi {allocation_id} tidak milik PO {accurate_po_id}."
+            )
         if float(live["qty"]) != expected_qty:
             raise AllocationConcurrencyError(
                 "Alokasi berubah oleh proses lain — muat ulang lalu coba revisi lagi."
@@ -1065,7 +1550,10 @@ def _revise_allocation_qty_under_writer_lease(
             raise AllocationBelowConfirmedPrintError()
 
         total_others = (
-            schedules.active_allocated_qty(db, line_id, session=session) - expected_qty
+            schedules.active_allocated_qty(
+                db, line_id, accurate_po_id=accurate_po_id, session=session
+            )
+            - expected_qty
         )
         if total_others < 0:
             total_others = 0.0
@@ -1108,7 +1596,9 @@ def _revise_allocation_qty_under_writer_lease(
             if synced is None:
                 raise AllocationBelowConfirmedPrintError()
 
-        final_total = schedules.active_allocated_qty(db, line_id, session=session)
+        final_total = schedules.active_allocated_qty(
+            db, line_id, accurate_po_id=accurate_po_id, session=session
+        )
         if final_total > qty_target:
             raise ScheduleQuantityError(
                 f"Total alokasi {final_total:g} melampaui Qty item line {qty_target:g}."
@@ -1195,7 +1685,10 @@ def _scan_reschedule_under_writer_lease(
             continue
         line_id = str(line.get("accurate_line_id") or "")
         allocations = schedules.list_allocations(
-            db, accurate_line_id=line_id, include_released=True
+            db,
+            accurate_line_id=line_id,
+            accurate_po_id=accurate_po_id,
+            include_released=True,
         )
         stale = [a for a in allocations if str(a.get("schedule_date")) < today]
         if not stale:

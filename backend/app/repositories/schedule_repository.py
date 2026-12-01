@@ -104,10 +104,14 @@ def list_allocations(
     db: Database,
     *,
     accurate_line_id: str,
+    accurate_po_id: str | None = None,
     include_released: bool = False,
 ) -> list[dict[str, Any]]:
+    """Daftar alokasi. Isi accurate_po_id untuk isolasi lintas PO."""
     _ensure_once(db)
     query: dict[str, Any] = {"accurate_line_id": accurate_line_id}
+    if accurate_po_id is not None and str(accurate_po_id).strip():
+        query["accurate_po_id"] = str(accurate_po_id).strip()
     if not include_released:
         query["status"] = STATUS_ACTIVE
     return list(
@@ -126,11 +130,22 @@ def get_allocation(
 
 
 def active_allocated_qty(
-    db: Database, accurate_line_id: str, *, session: Any | None = None
+    db: Database,
+    accurate_line_id: str,
+    *,
+    accurate_po_id: str | None = None,
+    session: Any | None = None,
 ) -> float:
+    """Total qty alokasi aktif. Isi accurate_po_id untuk isolasi lintas PO."""
+    match: dict[str, Any] = {
+        "accurate_line_id": accurate_line_id,
+        "status": STATUS_ACTIVE,
+    }
+    if accurate_po_id is not None and str(accurate_po_id).strip():
+        match["accurate_po_id"] = str(accurate_po_id).strip()
     rows = allocations_collection(db).aggregate(
         [
-            {"$match": {"accurate_line_id": accurate_line_id, "status": STATUS_ACTIVE}},
+            {"$match": match},
             {"$group": {"_id": None, "total": {"$sum": "$qty"}}},
         ],
         session=session,

@@ -686,7 +686,7 @@ export function handleSimRequest(
         )
       : [...cetak];
 
-    const facets = {
+    const facets: Record<string, string[]> = {
       outletName: Array.from(
         new Set(filtered.map((l) => l.outlet_name || "").filter(Boolean)),
       ).sort(),
@@ -736,10 +736,86 @@ export function handleSimRequest(
       }
     }
 
+    type SimLine = (typeof filtered)[number];
+    type SimBoardRow = SimLine & {
+      row_kind: "allocation" | "remainder";
+      row_key: string;
+      board_allocation_id: string | null;
+      display_qty_allocated: number;
+      display_qty_unallocated: number;
+      display_qty_printed: number;
+      display_operator: string;
+      display_schedule_date: string;
+      schedule_date?: string;
+      created_at?: string;
+    };
+    const expanded: SimBoardRow[] = [];
+    for (const line of filtered) {
+      const active = (line.allocations || []).filter((a) => a.status === "active");
+      const activePrinted = active.reduce((s, a) => s + (a.qty_printed || 0), 0);
+      for (const alloc of active) {
+        const scheduleDate = (alloc.schedule_date || "").slice(0, 10);
+        expanded.push({
+          ...line,
+          row_kind: "allocation",
+          row_key: alloc.allocation_id,
+          board_allocation_id: alloc.allocation_id,
+          display_qty_allocated: alloc.qty,
+          display_qty_unallocated: 0,
+          display_qty_printed: alloc.qty_printed || 0,
+          display_operator:
+            (alloc.operator_display_name || "").trim() || "Nama belum tersedia",
+          display_schedule_date: scheduleDate,
+          schedule_date: scheduleDate,
+          created_at: (alloc as { created_at?: string }).created_at || "",
+        });
+      }
+      const remaining = Math.max(line.qty_target - active.reduce((s, a) => s + a.qty, 0), 0);
+      if (active.length === 0 || remaining > 0) {
+        expanded.push({
+          ...line,
+          row_kind: "remainder",
+          row_key: `${line.accurate_po_id}:${line.accurate_line_id}:remainder`,
+          board_allocation_id: null,
+          display_qty_allocated: 0,
+          display_qty_unallocated: remaining,
+          display_qty_printed: Math.max(line.qty_printed - activePrinted, 0),
+          display_operator: "",
+          display_schedule_date: "",
+          schedule_date: "",
+          created_at: "",
+        });
+      }
+    }
+    let displayRows = expanded;
+    if (rawCf) {
+      try {
+        const cf = JSON.parse(rawCf) as Record<string, string[] | null>;
+        if (cf.operators != null) {
+          const wanted = new Set(cf.operators.map(String));
+          displayRows = displayRows.filter((r) => wanted.has(r.display_operator));
+        }
+        if (cf.scheduleDates != null) {
+          const wanted = new Set(cf.scheduleDates.map(String));
+          displayRows = displayRows.filter((r) =>
+            wanted.has(r.display_schedule_date),
+          );
+        }
+      } catch {
+        // ignore invalid JSON in sim
+      }
+    }
+    facets.operators = Array.from(
+      new Set(expanded.map((r) => r.display_operator).filter(Boolean)),
+    ).sort();
+    facets.scheduleDates = Array.from(
+      new Set(expanded.map((r) => r.display_schedule_date).filter(Boolean)),
+    ).sort();
+
     const sortBy = url.searchParams.get("sortBy") || "";
     const sortDir = (url.searchParams.get("sortDir") || "desc").toLowerCase();
     const mul = sortDir === "asc" ? 1 : -1;
-    const sortGet: Record<string, (l: (typeof filtered)[number]) => string | number> = {
+    const sortGet: Record<string, (l: SimBoardRow) => string | number> = {
       poNo: (l) => l.po_no,
       outletName: (l) => l.outlet_name || "",
       paintColor: (l) => l.paint_color || "",
@@ -747,10 +823,15 @@ export function handleSimRequest(
       lineId: (l) => l.accurate_line_id,
       qtyTarget: (l) => l.qty_target,
       shipDates: (l) => (l.ship_dates && l.ship_dates[0]) || "",
+      qtyAllocated: (l) => l.display_qty_allocated,
+      qtyUnallocated: (l) => l.display_qty_unallocated,
+      qtyPrinted: (l) => l.display_qty_printed,
+      operators: (l) => l.display_operator,
+      scheduleDates: (l) => l.display_schedule_date,
     };
     if (sortBy && sortGet[sortBy]) {
       const get = sortGet[sortBy];
-      filtered = [...filtered].sort((a, b) => {
+      displayRows = [...displayRows].sort((a, b) => {
         const va = get(a);
         const vb = get(b);
         if (typeof va === "number" && typeof vb === "number") {
@@ -758,12 +839,25 @@ export function handleSimRequest(
         }
         return String(va).localeCompare(String(vb), "id", { numeric: true }) * mul;
       });
+    } else {
+      const dated = displayRows.filter((r) => r.display_schedule_date);
+      const undated = displayRows.filter((r) => !r.display_schedule_date);
+      dated.sort((a, b) => {
+        const byDate = b.display_schedule_date.localeCompare(a.display_schedule_date);
+        if (byDate) return byDate;
+        const byCreated = String(b.created_at || "").localeCompare(String(a.created_at || ""));
+        if (byCreated) return byCreated;
+        return String(b.board_allocation_id || "").localeCompare(
+          String(a.board_allocation_id || ""),
+        );
+      });
+      displayRows = [...dated, ...undated];
     }
 
-    const total = filtered.length;
+    const total = displayRows.length;
     const totalPages = Math.max(1, Math.ceil(total / pageSize) || 1);
     const start = (page - 1) * pageSize;
-    const items = filtered.slice(start, start + pageSize);
+    const items = displayRows.slice(start, start + pageSize);
     const totalQty = filtered.reduce((s, l) => s + l.qty_target, 0);
     const qtyAllocated = filtered.reduce((s, l) => s + l.qty_allocated, 0);
     const qtyPrinted = filtered.reduce((s, l) => s + l.qty_printed, 0);
@@ -778,7 +872,7 @@ export function handleSimRequest(
       accepted_only: true,
       source: "api-simulation",
       filter_facets: facets,
-      sort_by: sortBy || "updated_at",
+      sort_by: sortBy || "schedule_date",
       sort_dir: sortDir,
       kpi: {
         total_qty_so: totalQty,

@@ -29,6 +29,8 @@ const SERVER_FILTER_COLS = new Set([
   "itemName",
   "lineId",
   "shipDates",
+  "operators",
+  "scheduleDates",
 ]);
 
 function headerToColumnFilters(
@@ -412,9 +414,9 @@ export function ScheduleApiPanel() {
         hideable: true,
         filterType: "number",
         defaultWidth: 110,
-        getFilterValue: (row) => String(row.qty_allocated),
-        getSortValue: (row) => row.qty_allocated,
-        render: (row) => qty(row.qty_allocated),
+        getFilterValue: (row) => String(row.display_qty_allocated ?? 0),
+        getSortValue: (row) => row.display_qty_allocated ?? 0,
+        render: (row) => qty(row.display_qty_allocated ?? 0),
       },
       {
         id: "qtyUnallocated",
@@ -422,9 +424,9 @@ export function ScheduleApiPanel() {
         hideable: true,
         filterType: "number",
         defaultWidth: 120,
-        getFilterValue: (row) => String(row.qty_unallocated),
-        getSortValue: (row) => row.qty_unallocated,
-        render: (row) => qty(row.qty_unallocated),
+        getFilterValue: (row) => String(row.display_qty_unallocated ?? 0),
+        getSortValue: (row) => row.display_qty_unallocated ?? 0,
+        render: (row) => qty(row.display_qty_unallocated ?? 0),
       },
       {
         id: "qtyPrinted",
@@ -432,9 +434,9 @@ export function ScheduleApiPanel() {
         hideable: true,
         filterType: "number",
         defaultWidth: 100,
-        getFilterValue: (row) => String(row.qty_printed),
-        getSortValue: (row) => row.qty_printed,
-        render: (row) => qty(row.qty_printed),
+        getFilterValue: (row) => String(row.display_qty_printed ?? 0),
+        getSortValue: (row) => row.display_qty_printed ?? 0,
+        render: (row) => qty(row.display_qty_printed ?? 0),
       },
       {
         id: "operators",
@@ -442,24 +444,9 @@ export function ScheduleApiPanel() {
         hideable: true,
         filterType: "text",
         defaultWidth: 160,
-        getFilterValue: (row) =>
-          row.allocations
-            .map(
-              (a) =>
-                a.operator_display_name ||
-                a.operator_email ||
-                "",
-            )
-            .join(" "),
-        render: (row) =>
-          row.allocations.length
-            ? row.allocations
-                .map((a) =>
-                  (a.operator_display_name || "").trim() ||
-                  "Nama belum tersedia",
-                )
-                .join(", ")
-            : "—",
+        getFilterValue: (row) => row.display_operator || "",
+        getSortValue: (row) => row.display_operator || "",
+        render: (row) => row.display_operator || "—",
       },
       {
         id: "scheduleDates",
@@ -467,14 +454,12 @@ export function ScheduleApiPanel() {
         hideable: true,
         filterType: "date",
         defaultWidth: 120,
-        getFilterValue: (row) =>
-          row.allocations.map((a) => a.schedule_date).join(" "),
-        render: (row) => {
-          const dates = Array.from(
-            new Set(row.allocations.map((a) => a.schedule_date).filter(Boolean)),
-          );
-          return dates.length ? dates.join(", ") : "—";
-        },
+        getFilterValue: (row) => row.display_schedule_date || "",
+        getSortValue: (row) => row.display_schedule_date || "",
+        render: (row) =>
+          row.display_schedule_date
+            ? formatDateDisplay(row.display_schedule_date, "—")
+            : "—",
       },
       {
         id: "shipDates",
@@ -579,7 +564,9 @@ export function ScheduleApiPanel() {
         filterFacets={filterFacets}
         onServerHeaderChange={onServerHeaderChange}
         dynamicStickyOffsets={pwaOps}
-        rowKey={(r) => `${r.accurate_po_id}:${r.accurate_line_id}`}
+        rowKey={(r) =>
+          r.row_key || `${r.accurate_po_id}:${r.accurate_line_id}`
+        }
         enableColumnManager
         inlineColumnTools
         page={page}
