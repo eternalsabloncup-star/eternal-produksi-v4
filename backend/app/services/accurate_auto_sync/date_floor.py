@@ -77,6 +77,134 @@ def parse_accurate_trans_date(value: Any) -> date | None:
     return None
 
 
+# Live list lastUpdate (2026-12-01 VPS): ``dd/MM/yyyy HH:MM:SS`` tanpa offset.
+# Bandingkan sebagai naive wall-clock — jangan menebak konversi zona.
+_LAST_UPDATE_FORMATS: tuple[str, ...] = (
+    "%d/%m/%Y %H:%M:%S.%f",
+    "%d/%m/%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%Y",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%d",
+)
+
+
+def parse_accurate_last_update(value: Any) -> datetime | None:
+    """Parse ``lastUpdate`` Accurate untuk guard sort kronologis.
+
+    Returns ``None`` jika kosong/invalid. Tidak mengasumsikan timezone offset.
+    Mendukung format live dd/MM/yyyy HH:MM:SS dan epoch digit (fixture tes).
+    """
+    text = as_text(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        try:
+            n = int(text)
+        except ValueError:
+            return None
+        # Detik vs milidetik — ambang 1e12 ≈ 2001-09 dalam ms.
+        if n >= 1_000_000_000_000:
+            n = n / 1000.0
+        elif n < 1_000_000_000:
+            return None
+        try:
+            return datetime.fromtimestamp(n)
+        except (OverflowError, OSError, ValueError):
+            return None
+    cleaned = text
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1]
+    try:
+        if "T" in cleaned and ("+" in cleaned[10:] or cleaned.count("-") >= 3):
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(
+                tzinfo=None
+            )
+    except ValueError:
+        pass
+    for fmt in _LAST_UPDATE_FORMATS:
+        try:
+            return datetime.strptime(cleaned, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def last_update_timestamps_desc_ok(rows: list[dict[str, Any]]) -> bool | None:
+    """Guard kronologis ``lastUpdate|desc``.
+
+    - ``None`` — ada baris tanpa lastUpdate (kontrak lama: field absen).
+    - ``False`` — invalid/unparseable, atau inversi kronologis sejati.
+    - ``True`` — descending atau setara (tie diizinkan).
+    """
+    stamps: list[datetime] = []
+    for row in rows:
+        raw = row.get("lastUpdate")
+        if raw is None or as_text(raw) == "":
+            return None
+        parsed = parse_accurate_last_update(raw)
+        if parsed is None:
+            return False
+        stamps.append(parsed)
+    if not stamps:
+        return None
+    for prev, cur in zip(stamps, stamps[1:]):
+        if prev < cur:
+            return False
+    return True
+
+
+def sanitize_last_update_sort_break(
+    rows: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Bukti sanitized untuk sort_unstable — tanpa nama pelanggan/nilai uang."""
+    import hashlib
+
+    prev_raw: str | None = None
+    prev_dt: datetime | None = None
+    prev_id: str | None = None
+    for idx, row in enumerate(rows):
+        raw = as_text(row.get("lastUpdate"))
+        cur_id = as_text(row.get("id"))
+        pseudo = (
+            "id#" + hashlib.sha256(cur_id.encode()).hexdigest()[:10] if cur_id else None
+        )
+        parsed = parse_accurate_last_update(raw) if raw else None
+        if prev_raw is not None:
+            lex_ok = prev_raw >= raw
+            chrono_ok = (
+                None
+                if prev_dt is None or parsed is None
+                else prev_dt >= parsed
+            )
+            if lex_ok is False or chrono_ok is False:
+                return {
+                    "pos_prev": idx - 1,
+                    "pos_curr": idx,
+                    "pseudo_prev": (
+                        "id#"
+                        + hashlib.sha256((prev_id or "").encode()).hexdigest()[:10]
+                        if prev_id
+                        else None
+                    ),
+                    "pseudo_curr": pseudo,
+                    "raw_prev": prev_raw,
+                    "raw_curr": raw,
+                    "chrono_prev": prev_dt.isoformat(sep=" ") if prev_dt else None,
+                    "chrono_curr": parsed.isoformat(sep=" ") if parsed else None,
+                    "lex_ok_pair": lex_ok,
+                    "chrono_ok_pair": chrono_ok,
+                }
+        prev_raw = raw
+        prev_dt = parsed
+        prev_id = cur_id
+    return None
+
+
 def accurate_trans_date_filter_params(start: date) -> dict[str, str]:
     """Parameter list Accurate yang terbukti hidup (BETWEEN)."""
     return {

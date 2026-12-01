@@ -44,7 +44,9 @@ class FakeAccurateClient:
         # Default Accurate list may omit lastUpdate unless fields requested.
         if "lastUpdate" in str(params.get("fields") or ""):
             for r in rows:
-                r.setdefault("lastUpdate", f"ts-{r.get('id')}")
+                # Epoch detik — parseable oleh guard kronologis (bukan "ts-{id}").
+                rid = int(r.get("id") or 0)
+                r.setdefault("lastUpdate", str(1_800_000_000 + rid))
         if sort.startswith("id|asc") or sort == "id":
             rows = sorted(rows, key=lambda r: int(r.get("id") or 0))
         elif sort.startswith("id|desc"):
@@ -52,7 +54,9 @@ class FakeAccurateClient:
         elif "lastUpdate" in sort:
             rows = sorted(
                 rows,
-                key=lambda r: str(r.get("lastUpdate") or ""),
+                key=lambda r: int(r.get("lastUpdate") or 0)
+                if str(r.get("lastUpdate") or "").isdigit()
+                else str(r.get("lastUpdate") or ""),
                 reverse=True,
             )
         start = (page - 1) * size
@@ -167,6 +171,7 @@ def test_po_auto_sync_creates_inbox_without_accepting(
     assert (doc.get("operational") or {}).get("acceptance", {}).get("status") != ACCEPTANCE_ACCEPTED
 
 
+
 def test_po_auto_sync_idempotent_unchanged(
     auto_sync_db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -175,7 +180,13 @@ def test_po_auto_sync_idempotent_unchanged(
 
     clear_settings_cache()
     payload = _payload()
+    # Seed seperti hasil ingest (branch_id wajib) — upsert mentah tanpa cabang
+    # memicu review existing_missing_branch_id, bukan unchanged.
     upsert_sales_order(auto_sync_db, normalize_sales_order(payload))
+    auto_sync_db["accurate_sales_orders"].update_one(
+        {"accurate_id": "95106"},
+        {"$set": {"branch_id": "50"}},
+    )
     client = FakeAccurateClient(list_rows=[{"id": 95106}], details={"95106": payload})
     result = po_job.run_po_auto_sync(auto_sync_db, client=client)
     assert result["counters"]["unchanged"] == 1
