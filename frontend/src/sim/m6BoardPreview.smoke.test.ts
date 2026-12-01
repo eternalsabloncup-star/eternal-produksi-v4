@@ -30,13 +30,15 @@ describe("M6 sim board preview", () => {
         paint_color?: string;
         ship_dates?: string[];
       }>;
-      kpi: { print_line_count: number };
+      kpi: { print_line_count: number; total_qty_so: number; qty_allocated: number };
       filter_facets: Record<string, string[]>;
       accepted_only: boolean;
     };
     expect(body.accepted_only).toBe(true);
-    expect(body.total).toBeGreaterThan(0);
-    expect(body.kpi.print_line_count).toBe(body.total);
+    expect(body.kpi.print_line_count).toBe(1);
+    expect(body.total).toBe(2);
+    expect(body.kpi.total_qty_so).toBe(5000);
+    expect(body.kpi.qty_allocated).toBe(2500);
     expect(body.filter_facets.outletName?.length).toBeGreaterThan(0);
     const row = body.items[0];
     expect(row).toBeTruthy();

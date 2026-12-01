@@ -373,6 +373,329 @@ def _facets_from_light_rows(rows: list[dict[str, Any]]) -> dict[str, list[str]]:
     }
 
 
+def _created_sort_token(value: Any) -> str:
+    """Token urutan created_at. Revisi qty tidak mengubah token ini."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return str(value or "")
+
+
+def _load_active_allocs_for_pairs(
+    db: Database, light_rows: list[dict[str, Any]]
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Satu query alokasi aktif untuk pasangan PO+line yang sudah teridentifikasi."""
+    from app.repositories.schedule_repository import (
+        STATUS_ACTIVE,
+        allocations_collection,
+    )
+
+    pair_keys = {
+        (str(r["accurate_po_id"]), str(r["accurate_line_id"])) for r in light_rows
+    }
+    if not pair_keys:
+        return {}
+    po_ids = list({po for po, _line in pair_keys})
+    line_ids = list({line for _po, line in pair_keys})
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for doc in allocations_collection(db).find(
+        {
+            "status": STATUS_ACTIVE,
+            "accurate_po_id": {"$in": po_ids},
+            "accurate_line_id": {"$in": line_ids},
+        },
+        {"_id": 0},
+    ):
+        key = (str(doc.get("accurate_po_id") or ""), str(doc.get("accurate_line_id") or ""))
+        if key not in pair_keys:
+            continue
+        grouped.setdefault(key, []).append(doc)
+    return grouped
+
+
+def _active_operator_labels(db: Database, emails: set[str]) -> dict[str, str]:
+    """Satu lookup Master untuk label operator aktif. Email lain → tidak ada label."""
+    from app.db import users_collection
+    from app.domain.operational import normalize_operational_role
+    from app.models.user import normalize_email
+    from app.repositories.settings_user_repository import operator_display_label
+
+    needles: list[str] = []
+    seen: set[str] = set()
+    for raw in emails:
+        email_n = normalize_email(str(raw or ""))
+        if not email_n or email_n in seen:
+            continue
+        seen.add(email_n)
+        needles.append(email_n)
+    if not needles:
+        return {}
+    labels: dict[str, str] = {}
+    for doc in users_collection(db).find(
+        {"email_normalized": {"$in": needles}},
+        {
+            "email_normalized": 1,
+            "display_name": 1,
+            "is_active": 1,
+            "operational_role": 1,
+        },
+    ):
+        if not bool(doc.get("is_active", False)):
+            continue
+        if normalize_operational_role(
+            str(doc.get("operational_role"))
+            if doc.get("operational_role") is not None
+            else None
+        ) != "operator":
+            continue
+        email_n = str(doc.get("email_normalized") or "").strip()
+        if not email_n:
+            continue
+        labels[email_n] = operator_display_label(doc.get("display_name"), email_n)
+    return labels
+
+
+def _operator_cell(email: str, labels: dict[str, str]) -> str:
+    from app.models.user import normalize_email
+    from app.repositories.settings_user_repository import USER_NAME_UNAVAILABLE
+
+    email_n = normalize_email(str(email or ""))
+    label = labels.get(email_n) or ""
+    return label if label else USER_NAME_UNAVAILABLE
+
+
+def _light_identity(light: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "accurate_po_id": str(light.get("accurate_po_id") or ""),
+        "accurate_line_id": str(light.get("accurate_line_id") or ""),
+        "qty_target": float(light.get("qty_target") or 0),
+        "updated_at": light.get("updated_at"),
+        "po_no": light.get("po_no") or "",
+        "outlet_name": light.get("outlet_name") or "",
+        "paint_color": light.get("paint_color") or "",
+        "item_name": light.get("item_name") or "",
+        "ship_dates": list(light.get("ship_dates") or []),
+    }
+
+
+def _expand_board_rows(
+    light_rows: list[dict[str, Any]],
+    allocs_by_pair: dict[tuple[str, str], list[dict[str, Any]]],
+    labels: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Satu alokasi aktif = satu baris. Sisa qty = satu baris remainder."""
+    rows: list[dict[str, Any]] = []
+    for light in light_rows:
+        ident = _light_identity(light)
+        key = (ident["accurate_po_id"], ident["accurate_line_id"])
+        allocs = list(allocs_by_pair.get(key) or [])
+        target = float(ident["qty_target"] or 0)
+        allocated = sum(float(a.get("qty") or 0) for a in allocs)
+        remaining = max(target - allocated, 0.0)
+        for alloc in allocs:
+            aid = str(alloc.get("allocation_id") or "")
+            schedule_date = str(alloc.get("schedule_date") or "").strip()
+            if len(schedule_date) >= 10:
+                schedule_date = schedule_date[:10]
+            rows.append(
+                {
+                    **ident,
+                    "row_kind": "allocation",
+                    "row_key": aid,
+                    "board_allocation_id": aid,
+                    "schedule_date": schedule_date,
+                    "created_at": alloc.get("created_at"),
+                    "display_qty_allocated": float(alloc.get("qty") or 0),
+                    "display_qty_unallocated": 0.0,
+                    "display_operator": _operator_cell(
+                        str(alloc.get("operator_email") or ""), labels
+                    ),
+                }
+            )
+        if not allocs or remaining > 0:
+            rows.append(
+                {
+                    **ident,
+                    "row_kind": "remainder",
+                    "row_key": f"{ident['accurate_po_id']}:{ident['accurate_line_id']}:remainder",
+                    "board_allocation_id": None,
+                    "schedule_date": "",
+                    "created_at": None,
+                    "display_qty_allocated": 0.0,
+                    "display_qty_unallocated": remaining,
+                    "display_operator": "",
+                }
+            )
+    return rows
+
+
+def _split_board_filters(
+    column_filters: dict[str, list[str] | None] | None,
+) -> tuple[dict[str, list[str] | None] | None, dict[str, list[str] | None] | None]:
+    if not column_filters:
+        return None, None
+    item_keys = {
+        "outletName",
+        "paintColor",
+        "poNo",
+        "itemName",
+        "lineId",
+        "shipDates",
+    }
+    row_keys = {"operators", "scheduleDates"}
+    item = {k: v for k, v in column_filters.items() if k in item_keys}
+    row = {k: v for k, v in column_filters.items() if k in row_keys}
+    return (item or None), (row or None)
+
+
+def _apply_display_row_filters(
+    rows: list[dict[str, Any]],
+    column_filters: dict[str, list[str] | None] | None,
+) -> list[dict[str, Any]]:
+    if not column_filters:
+        return rows
+    out = rows
+    for col_id, selected in column_filters.items():
+        if selected is None:
+            continue
+        wanted = {str(v) for v in selected}
+        if col_id == "operators":
+            out = [r for r in out if str(r.get("display_operator") or "") in wanted]
+        elif col_id == "scheduleDates":
+            out = [r for r in out if str(r.get("schedule_date") or "") in wanted]
+    return out
+
+
+def _sort_board_rows_default(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Tanggal jadwal terbaru di atas. Baris tanpa tanggal di bawah."""
+    dated = [r for r in rows if str(r.get("schedule_date") or "").strip()]
+    undated = [r for r in rows if not str(r.get("schedule_date") or "").strip()]
+    dated.sort(
+        key=lambda r: (
+            str(r.get("schedule_date") or ""),
+            _created_sort_token(r.get("created_at")),
+            str(r.get("board_allocation_id") or ""),
+        ),
+        reverse=True,
+    )
+    undated.sort(
+        key=lambda r: (
+            str(r.get("updated_at") or ""),
+            str(r.get("accurate_po_id") or ""),
+            str(r.get("accurate_line_id") or ""),
+        ),
+        reverse=True,
+    )
+    return dated + undated
+
+
+def _sort_display_rows(
+    rows: list[dict[str, Any]],
+    *,
+    sort_by: str,
+    sort_dir: str | None,
+) -> list[dict[str, Any]]:
+    from app.services.display_enrichment import _calendar_sort_key
+
+    direction = (sort_dir or "desc").lower()
+    reverse = direction != "asc"
+    field_map = {
+        "updated_at": "updated_at",
+        "poNo": "po_no",
+        "outletName": "outlet_name",
+        "paintColor": "paint_color",
+        "itemName": "item_name",
+        "lineId": "accurate_line_id",
+        "qtyTarget": "qty_target",
+        "shipDates": "ship_dates",
+        "qtyAllocated": "display_qty_allocated",
+        "qtyUnallocated": "display_qty_unallocated",
+        "qtyPrinted": "display_qty_printed",
+        "operators": "display_operator",
+        "scheduleDates": "schedule_date",
+    }
+    key_field = field_map.get(sort_by, "updated_at")
+    numeric = {
+        "qty_target",
+        "display_qty_allocated",
+        "display_qty_unallocated",
+        "display_qty_printed",
+    }
+
+    def sort_key(row: dict[str, Any]) -> tuple:
+        if key_field == "ship_dates":
+            dates = row.get("ship_dates") or []
+            first = str(dates[0]) if dates else ""
+            return (
+                _calendar_sort_key(first),
+                str(row.get("row_key") or ""),
+            )
+        if key_field == "schedule_date":
+            return (
+                _calendar_sort_key(str(row.get("schedule_date") or "")),
+                str(row.get("row_key") or ""),
+            )
+        if key_field in numeric:
+            return (
+                float(row.get(key_field) or 0),
+                str(row.get("row_key") or ""),
+            )
+        return (
+            str(row.get(key_field) or ""),
+            str(row.get("row_key") or ""),
+        )
+
+    return sorted(rows, key=sort_key, reverse=reverse)
+
+
+def _overlay_board_row(
+    state: dict[str, Any], skeleton: dict[str, Any]
+) -> dict[str, Any]:
+    """Baris tampilan di atas state item yang sama untuk modal."""
+    from app.repositories.schedule_repository import STATUS_ACTIVE
+    from app.repositories.settings_user_repository import USER_NAME_UNAVAILABLE
+
+    item = dict(state)
+    item["row_kind"] = skeleton["row_kind"]
+    item["row_key"] = skeleton["row_key"]
+    item["board_allocation_id"] = skeleton["board_allocation_id"]
+    item["display_qty_allocated"] = float(skeleton["display_qty_allocated"])
+    item["display_qty_unallocated"] = float(skeleton["display_qty_unallocated"])
+    item["display_schedule_date"] = str(skeleton.get("schedule_date") or "")
+    item["display_operator"] = str(skeleton.get("display_operator") or "")
+    allocations = list(state.get("allocations") or [])
+    if skeleton["row_kind"] == "allocation":
+        aid = str(skeleton.get("board_allocation_id") or "")
+        alloc = next(
+            (a for a in allocations if str(a.get("allocation_id") or "") == aid),
+            None,
+        )
+        if alloc is None:
+            item["display_qty_printed"] = 0.0
+        else:
+            item["display_qty_printed"] = float(alloc.get("qty_printed") or 0)
+            name = str(alloc.get("operator_display_name") or "").strip()
+            item["display_operator"] = name or USER_NAME_UNAVAILABLE
+            schedule_date = str(alloc.get("schedule_date") or "").strip()
+            item["display_schedule_date"] = (
+                schedule_date[:10] if len(schedule_date) >= 10 else schedule_date
+            )
+    else:
+        active_printed = sum(
+            float(a.get("qty_printed") or 0)
+            for a in allocations
+            if a.get("status") == STATUS_ACTIVE
+        )
+        line_printed = float(state.get("qty_printed") or 0)
+        item["display_qty_printed"] = max(line_printed - active_printed, 0.0)
+        item["display_operator"] = ""
+        item["display_schedule_date"] = ""
+        item["display_qty_allocated"] = 0.0
+        item["display_qty_unallocated"] = float(skeleton["display_qty_unallocated"])
+    return item
+
+
 def build_accepted_schedule_board(
     db: Database,
     *,
@@ -479,10 +802,45 @@ def build_accepted_schedule_board(
 
     # Checklist header dari scope q (sebelum filter kolom) agar opsi tidak hilang.
     facets = _facets_from_light_rows(light_rows)
-    filtered = _apply_column_filters(light_rows, column_filters)
-    sorted_rows = _sort_light_rows(
-        filtered, sort_by=sort_by or "updated_at", sort_dir=sort_dir or "desc"
+    allocs_by_pair = _load_active_allocs_for_pairs(db, light_rows)
+    operator_emails = {
+        str(alloc.get("operator_email") or "")
+        for allocs in allocs_by_pair.values()
+        for alloc in allocs
+    }
+    operator_labels = _active_operator_labels(db, operator_emails)
+    expanded_for_facets = _expand_board_rows(
+        light_rows, allocs_by_pair, operator_labels
     )
+    facets["operators"] = sorted(
+        {
+            str(r.get("display_operator") or "")
+            for r in expanded_for_facets
+            if str(r.get("display_operator") or "")
+        }
+    )
+    facets["scheduleDates"] = sorted(
+        {
+            str(r.get("schedule_date") or "")
+            for r in expanded_for_facets
+            if str(r.get("schedule_date") or "")
+        }
+    )
+
+    item_filters, row_filters = _split_board_filters(column_filters)
+    filtered = _apply_column_filters(light_rows, item_filters)
+    # KPI tetap grain item, termasuk saat filter operator hanya memotong baris tampilan.
+    kpi = _board_kpi_from_light_rows(db, filtered)
+    display_rows = _expand_board_rows(filtered, allocs_by_pair, operator_labels)
+    display_rows = _apply_display_row_filters(display_rows, row_filters)
+    if sort_by:
+        sorted_rows = _sort_display_rows(
+            display_rows, sort_by=sort_by, sort_dir=sort_dir or "desc"
+        )
+        reported_sort = sort_by
+    else:
+        sorted_rows = _sort_board_rows_default(display_rows)
+        reported_sort = "schedule_date"
 
     total_rows = len(sorted_rows)
     total_pages = max(1, (total_rows + page_size - 1) // page_size) if total_rows else 1
@@ -492,8 +850,6 @@ def build_accepted_schedule_board(
         page_keys = []
     elif page > total_pages:
         page_keys = []
-
-    kpi = _board_kpi_from_light_rows(db, sorted_rows)
 
     page_po_ids = list(dict.fromkeys(str(r["accurate_po_id"]) for r in page_keys))
     po_by_id: dict[str, dict[str, Any]] = {}
@@ -506,22 +862,28 @@ def build_accepted_schedule_board(
         notes = list_active_delivery_notes_for_po(db, po_id)
         dates_by_po[po_id] = ship_dates_by_line_id(notes)
 
+    line_states: dict[tuple[str, str], dict[str, Any] | None] = {}
     items: list[dict[str, Any]] = []
     for key in page_keys:
         po_id = str(key["accurate_po_id"])
         line_id = str(key["accurate_line_id"])
-        po_doc = po_by_id.get(po_id)
-        if po_doc is None:
+        pair = (po_id, line_id)
+        if pair not in line_states:
+            po_doc = po_by_id.get(po_id)
+            if po_doc is None:
+                line_states[pair] = None
+            else:
+                line_states[pair] = line_schedule_state(
+                    db,
+                    po_doc,
+                    line_id,
+                    outlet_name=outlet_name_from_po(po_doc),
+                    ship_dates=dates_by_po.get(po_id, {}).get(line_id, []),
+                )
+        state = line_states[pair]
+        if state is None:
             continue
-        items.append(
-            line_schedule_state(
-                db,
-                po_doc,
-                line_id,
-                outlet_name=outlet_name_from_po(po_doc),
-                ship_dates=dates_by_po.get(po_id, {}).get(line_id, []),
-            )
-        )
+        items.append(_overlay_board_row(state, key))
 
     return {
         "items": items,
@@ -530,12 +892,12 @@ def build_accepted_schedule_board(
         "page": page,
         "pageSize": page_size,
         "total_pages": total_pages,
-        "po_count": len({str(r["accurate_po_id"]) for r in sorted_rows}),
+        "po_count": len({str(r["accurate_po_id"]) for r in filtered}),
         "accepted_only": True,
         "source": "mongodb",
         "kpi": kpi,
         "filter_facets": facets,
-        "sort_by": sort_by or "updated_at",
+        "sort_by": reported_sort,
         "sort_dir": (sort_dir or "desc").lower(),
     }
 

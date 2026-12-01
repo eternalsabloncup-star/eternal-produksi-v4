@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
 from pymongo.database import Database
@@ -430,6 +431,278 @@ def test_board_kpi_allocation_uses_po_line_composite(db: Database) -> None:
     )
 
     board = scheduling_service.build_accepted_schedule_board(db, page_size=10)
-    assert board["total"] == 2
+    # Dua alokasi parsial → dua baris alokasi + dua baris sisa. KPI tetap 2 item.
+    assert board["kpi"]["print_line_count"] == 2
+    assert board["total"] == 4
+    assert board["kpi"]["total_qty_so"] == 200.0
     # Tanpa komposit PO+line, kedua baris bisa mendapat 50 — harus 40+10.
     assert board["kpi"]["qty_allocated"] == 50.0
+
+
+def _line_id(aid: str) -> str:
+    return f"{aid}-L0"
+
+
+def _set_qty(db: Database, aid: str, qty: float) -> None:
+    doc = db["accurate_sales_orders"].find_one({"accurate_id": aid})
+    assert doc is not None
+    items = list(doc["header"]["items"])
+    items[0] = {**items[0], "qty": qty, "accurate_line_id": _line_id(aid)}
+    db["accurate_sales_orders"].update_one(
+        {"accurate_id": aid},
+        {"$set": {"header.items": items}},
+    )
+
+
+def _put_alloc(
+    db: Database,
+    *,
+    aid: str,
+    allocation_id: str,
+    qty: float,
+    schedule_date: str,
+    created_at: datetime,
+    operator_email: str = "op@eternal.local",
+) -> None:
+    from app.repositories.schedule_repository import insert_allocation
+
+    insert_allocation(
+        db,
+        allocation_id=allocation_id,
+        accurate_po_id=aid,
+        po_no=f"PO/BULK/{aid}",
+        accurate_line_id=_line_id(aid),
+        item_code="CUP-0",
+        operator_email=operator_email,
+        qty=qty,
+        schedule_date=schedule_date,
+        created_by="test",
+    )
+    db["production_allocations"].update_one(
+        {"allocation_id": allocation_id},
+        {"$set": {"created_at": created_at}},
+    )
+
+
+def test_board_one_row_per_active_allocation(db: Database) -> None:
+    """Kontrak Owner: alokasi terpisah, sisa di bawah, KPI tidak menggandakan qty."""
+    from app.repositories import gate_repository as gates
+    from app.repositories.schedule_repository import update_allocation_qty
+
+    _bulk_accepted_pos(db, 1, start=380000)
+    _set_qty(db, "380000", 1000)
+    empty = scheduling_service.build_accepted_schedule_board(db)
+    assert empty["total"] == 1
+    assert empty["kpi"]["print_line_count"] == 1
+    assert empty["items"][0]["row_kind"] == "remainder"
+    assert empty["items"][0]["board_allocation_id"] is None
+    assert empty["items"][0]["display_qty_unallocated"] == 1000
+    assert empty["items"][0]["display_qty_allocated"] == 0
+    assert empty["items"][0]["qty_target"] == 1000
+
+    _put_alloc(
+        db,
+        aid="380000",
+        allocation_id="alloc:380000-L0:1",
+        qty=500,
+        schedule_date="2026-11-16",
+        created_at=datetime(2026, 11, 16, 8, 0, tzinfo=timezone.utc),
+    )
+    partial = scheduling_service.build_accepted_schedule_board(db)
+    assert partial["kpi"]["print_line_count"] == 1
+    assert partial["kpi"]["total_qty_so"] == 1000
+    assert partial["kpi"]["qty_allocated"] == 500
+    assert partial["total"] == 2
+    assert [r["row_kind"] for r in partial["items"]] == ["allocation", "remainder"]
+    alloc_row, rest_row = partial["items"]
+    assert alloc_row["row_key"] == "alloc:380000-L0:1"
+    assert alloc_row["display_qty_allocated"] == 500
+    assert alloc_row["display_qty_unallocated"] == 0
+    assert alloc_row["qty_target"] == 1000
+    assert alloc_row["display_schedule_date"] == "2026-11-16"
+    assert rest_row["row_key"] == "380000:380000-L0:remainder"
+    assert rest_row["display_qty_unallocated"] == 500
+    assert rest_row["display_qty_allocated"] == 0
+    assert rest_row["display_schedule_date"] == ""
+    assert rest_row["allocations"]
+
+    _put_alloc(
+        db,
+        aid="380000",
+        allocation_id="alloc:380000-L0:2",
+        qty=500,
+        schedule_date="2026-11-27",
+        created_at=datetime(2026, 11, 27, 9, 0, tzinfo=timezone.utc),
+    )
+    full = scheduling_service.build_accepted_schedule_board(db)
+    assert full["total"] == 2
+    assert full["kpi"]["print_line_count"] == 1
+    assert full["kpi"]["total_qty_so"] == 1000
+    assert full["kpi"]["qty_allocated"] == 1000
+    assert [r["row_kind"] for r in full["items"]] == ["allocation", "allocation"]
+    assert [r["display_schedule_date"] for r in full["items"]] == [
+        "2026-11-27",
+        "2026-11-16",
+    ]
+    assert {r["row_key"] for r in full["items"]} == {
+        "alloc:380000-L0:1",
+        "alloc:380000-L0:2",
+    }
+    for row in full["items"]:
+        assert row["qty_target"] == 1000
+        assert row["display_qty_allocated"] == 500
+        assert row["display_qty_unallocated"] == 0
+        assert len(row["display_schedule_date"]) == 10
+        assert "," not in (row["display_operator"] or "")
+
+    for gate in ("design", "payment"):
+        gates.set_gate(
+            db,
+            accurate_po_id="380000",
+            gate=gate,
+            state=gates.GATE_OPEN,
+            reason="uji",
+        )
+    opened = scheduling_service.build_accepted_schedule_board(db)
+    assert opened["total"] == 2
+    assert all(r["scheduling_unlocked"] is True for r in opened["items"])
+    assert all(len(r["allocations"]) == 2 for r in opened["items"])
+
+    update_allocation_qty(
+        db,
+        allocation_id="alloc:380000-L0:2",
+        qty=400,
+        actor_email="test",
+        reason="revisi",
+    )
+    revised = scheduling_service.build_accepted_schedule_board(db)
+    assert [r["row_key"] for r in revised["items"] if r["row_kind"] == "allocation"] == [
+        "alloc:380000-L0:2",
+        "alloc:380000-L0:1",
+    ]
+    changed = next(r for r in revised["items"] if r["row_key"] == "alloc:380000-L0:2")
+    assert changed["display_qty_allocated"] == 400
+    remainder = next(r for r in revised["items"] if r["row_kind"] == "remainder")
+    assert remainder["display_qty_unallocated"] == 100
+    assert revised["kpi"]["qty_allocated"] == 900
+    assert revised["kpi"]["total_qty_so"] == 1000
+
+    update_allocation_qty(
+        db,
+        allocation_id="alloc:380000-L0:1",
+        qty=0,
+        actor_email="test",
+        reason="lepas",
+    )
+    released = scheduling_service.build_accepted_schedule_board(db)
+    keys = {r["row_key"] for r in released["items"]}
+    assert "alloc:380000-L0:1" not in keys
+    assert "alloc:380000-L0:2" in keys
+    hist = next(r for r in released["items"] if r["row_kind"] == "remainder")
+    assert any(
+        a["allocation_id"] == "alloc:380000-L0:1" and a["status"] == "released"
+        for a in hist["allocations"]
+    )
+    assert hist["display_qty_unallocated"] == 600
+
+
+def test_board_identical_allocations_stay_separate_and_sort(db: Database) -> None:
+    _bulk_accepted_pos(db, 2, start=381000)
+    _set_qty(db, "381000", 1000)
+    _set_qty(db, "381001", 1000)
+    _put_alloc(
+        db,
+        aid="381000",
+        allocation_id="alloc:381000-L0:1",
+        qty=100,
+        schedule_date="2026-11-20",
+        created_at=datetime(2026, 11, 20, 8, 0, tzinfo=timezone.utc),
+        operator_email="noval@eternal.local",
+    )
+    _put_alloc(
+        db,
+        aid="381000",
+        allocation_id="alloc:381000-L0:2",
+        qty=100,
+        schedule_date="2026-11-20",
+        created_at=datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc),
+        operator_email="noval@eternal.local",
+    )
+    _put_alloc(
+        db,
+        aid="381001",
+        allocation_id="alloc:381001-L0:1",
+        qty=1000,
+        schedule_date="2026-11-10",
+        created_at=datetime(2026, 11, 10, 8, 0, tzinfo=timezone.utc),
+    )
+    board = scheduling_service.build_accepted_schedule_board(db, page_size=10)
+    dated = [r for r in board["items"] if r["row_kind"] == "allocation"]
+    undated = [r for r in board["items"] if r["row_kind"] == "remainder"]
+    assert [r["row_key"] for r in dated] == [
+        "alloc:381000-L0:2",
+        "alloc:381000-L0:1",
+        "alloc:381001-L0:1",
+    ]
+    assert len({r["row_key"] for r in dated}) == 3
+    assert undated
+    assert all(r["accurate_po_id"] == "381000" for r in undated)
+    assert board["items"].index(dated[-1]) < board["items"].index(undated[0])
+
+    from app.repositories.schedule_repository import update_allocation_qty
+
+    update_allocation_qty(
+        db,
+        allocation_id="alloc:381000-L0:2",
+        qty=150,
+        actor_email="test",
+        reason="revisi tidak mengubah urutan",
+    )
+    again = scheduling_service.build_accepted_schedule_board(db, page_size=10)
+    again_dated = [r["row_key"] for r in again["items"] if r["row_kind"] == "allocation"]
+    assert again_dated[:2] == ["alloc:381000-L0:2", "alloc:381000-L0:1"]
+
+
+def test_board_pagination_expands_before_page_cut(db: Database) -> None:
+    _bulk_accepted_pos(db, 1, start=382000)
+    _set_qty(db, "382000", 1000)
+    dates = ("2026-11-01", "2026-11-16", "2026-11-27")
+    for i, day in enumerate(dates, start=1):
+        _put_alloc(
+            db,
+            aid="382000",
+            allocation_id=f"alloc:382000-L0:{i}",
+            qty=200,
+            schedule_date=day,
+            created_at=datetime(2026, 11, i, 8, 0, tzinfo=timezone.utc),
+        )
+    first = scheduling_service.build_accepted_schedule_board(db, page=1, page_size=2)
+    second = scheduling_service.build_accepted_schedule_board(db, page=2, page_size=2)
+    assert first["total"] == 4
+    assert first["kpi"]["print_line_count"] == 1
+    assert first["total_pages"] == 2
+    assert [r["display_schedule_date"] for r in first["items"]] == [
+        "2026-11-27",
+        "2026-11-16",
+    ]
+    assert [r["row_kind"] for r in second["items"]] == ["allocation", "remainder"]
+    assert second["items"][0]["display_schedule_date"] == "2026-11-01"
+    seen = [r["row_key"] for r in first["items"] + second["items"]]
+    assert len(seen) == len(set(seen)) == 4
+    assert first["kpi"] == second["kpi"]
+
+    only_date = scheduling_service.build_accepted_schedule_board(
+        db,
+        column_filters={"scheduleDates": ["2026-11-16"]},
+    )
+    assert only_date["total"] == 1
+    assert only_date["items"][0]["row_key"] == "alloc:382000-L0:2"
+    assert only_date["kpi"]["print_line_count"] == 1
+    assert only_date["kpi"]["total_qty_so"] == 1000
+
+    explicit = scheduling_service.build_accepted_schedule_board(
+        db, sort_by="scheduleDates", sort_dir="asc", page_size=10
+    )
+    assert explicit["items"][0]["display_schedule_date"] == "2026-11-01"
+    assert explicit["items"][-1]["row_kind"] == "remainder"
+    assert explicit["sort_by"] == "scheduleDates"

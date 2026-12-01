@@ -100,6 +100,8 @@ def _parse_board_column_filters(
         "itemName",
         "lineId",
         "shipDates",
+        "operators",
+        "scheduleDates",
     }
     out: dict[str, list[str] | None] = {}
     for key, value in data.items():

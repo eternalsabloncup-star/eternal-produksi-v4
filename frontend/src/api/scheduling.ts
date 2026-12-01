@@ -66,6 +66,22 @@ export type LineSchedule = {
   allocations: Allocation[];
   gates: { design: GateState; payment: GateState };
   scheduling_unlocked: boolean;
+  /** allocation = satu alokasi aktif; remainder = sisa atau belum terjadwal. */
+  row_kind?: "allocation" | "remainder";
+  /** Identitas stabil baris board. Bukan indeks array. */
+  row_key?: string;
+  /** allocation_id baris ini. Null pada baris sisa. */
+  board_allocation_id?: string | null;
+  /** Qty alokasi baris ini. 0 pada baris sisa. Bukan total item. */
+  display_qty_allocated?: number;
+  /** Sisa qty hanya pada baris remainder. */
+  display_qty_unallocated?: number;
+  /** Qty cetak alokasi ini, atau sisa cetak yang tidak menempel pada alokasi aktif. */
+  display_qty_printed?: number;
+  /** Satu operator. Kosong pada baris sisa. */
+  display_operator?: string;
+  /** Tanggal jadwal YYYY-MM-DD. Kosong pada baris sisa. */
+  display_schedule_date?: string;
 };
 
 export class SchedulingApiError extends Error {
@@ -163,6 +179,8 @@ export type ScheduleBoardColumnFilters = {
   itemName?: string[] | null;
   lineId?: string[] | null;
   shipDates?: string[] | null;
+  operators?: string[] | null;
+  scheduleDates?: string[] | null;
 };
 
 export async function fetchScheduleBoard(opts?: {
