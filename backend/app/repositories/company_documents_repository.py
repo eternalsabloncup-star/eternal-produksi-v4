@@ -136,6 +136,7 @@ def ensure_company_documents_indexes(db: Database) -> list[str]:
 def require_company_documents_indexes(
     db: Database, *, session: Any | None = None
 ) -> None:
+    # Skip verify inside multi-doc transactions (indexes already bootstrapped).
     if session is not None:
         return
     from app.services.index_preflight import require_index_specs
@@ -370,15 +371,18 @@ def branch_used_bytes(db: Database, branch_scope: str) -> int:
     return int(rows[0].get("total") or 0)
 
 
-def ensure_quota_row(db: Database, branch_scope: str) -> None:
-    require_company_documents_indexes(db)
+def ensure_quota_row(
+    db: Database, branch_scope: str, *, session: Any | None = None
+) -> None:
+    require_company_documents_indexes(db, session=session)
     try:
         quota_collection(db).insert_one(
             {
                 "branch_scope": branch_scope,
                 "committed_bytes": branch_used_bytes(db, branch_scope),
                 "reserved_bytes": 0,
-            }
+            },
+            session=session,
         )
     except DuplicateKeyError:
         pass
@@ -390,12 +394,13 @@ def reserve_branch_quota(
     branch_scope: str,
     size_bytes: int,
     max_branch_bytes: int,
+    session: Any | None = None,
 ) -> None:
     """Atomic reservation — prevents concurrent uploads from overshooting quota."""
     if size_bytes <= 0:
         raise ValueError("Reservasi kuota membutuhkan ukuran positif.")
-    require_company_documents_indexes(db)
-    ensure_quota_row(db, branch_scope)
+    require_company_documents_indexes(db, session=session)
+    ensure_quota_row(db, branch_scope, session=session)
     updated = quota_collection(db).find_one_and_update(
         {
             "branch_scope": branch_scope,
@@ -414,15 +419,20 @@ def reserve_branch_quota(
         },
         {"$inc": {"reserved_bytes": size_bytes}},
         return_document=ReturnDocument.AFTER,
+        session=session,
     )
     if updated is None:
         raise ValueError("Kuota penyimpanan cabang habis.")
 
 
 def commit_branch_quota(
-    db: Database, *, branch_scope: str, size_bytes: int
+    db: Database,
+    *,
+    branch_scope: str,
+    size_bytes: int,
+    session: Any | None = None,
 ) -> None:
-    require_company_documents_indexes(db)
+    require_company_documents_indexes(db, session=session)
     quota_collection(db).update_one(
         {"branch_scope": branch_scope},
         {
@@ -431,14 +441,19 @@ def commit_branch_quota(
                 "reserved_bytes": -size_bytes,
             }
         },
+        session=session,
     )
 
 
 def release_branch_quota(
-    db: Database, *, branch_scope: str, size_bytes: int
+    db: Database,
+    *,
+    branch_scope: str,
+    size_bytes: int,
+    session: Any | None = None,
 ) -> None:
     """Release a reservation after failed upload — never touches committed."""
-    require_company_documents_indexes(db)
+    require_company_documents_indexes(db, session=session)
     # Clamp at zero so double-release stays idempotent.
     quota_collection(db).update_one(
         {"branch_scope": branch_scope},
@@ -454,28 +469,36 @@ def release_branch_quota(
                 }
             }
         ],
+        session=session,
     )
 
 
 def adjust_committed_quota(
-    db: Database, *, branch_scope: str, delta_bytes: int
+    db: Database,
+    *,
+    branch_scope: str,
+    delta_bytes: int,
+    session: Any | None = None,
 ) -> None:
-    """Adjust committed usage on trash/restore without touching reservations."""
-    require_company_documents_indexes(db)
-    ensure_quota_row(db, branch_scope)
+    """Adjust committed usage on trash/restore without touching reservations.
+
+    When ``session`` is set, the quota row must already exist — do not insert
+    inside a multi-doc transaction (DuplicateKeyError aborts the txn).
+    """
+    require_company_documents_indexes(db, session=session)
+    if session is None:
+        ensure_quota_row(db, branch_scope)
     if delta_bytes == 0:
         return
-    if delta_bytes > 0:
-        # Restore must not exceed max via committed alone — caller reserves first.
-        quota_collection(db).update_one(
-            {"branch_scope": branch_scope},
-            {"$inc": {"committed_bytes": delta_bytes}},
-        )
-        return
-    quota_collection(db).update_one(
+    res = quota_collection(db).update_one(
         {"branch_scope": branch_scope},
         {"$inc": {"committed_bytes": delta_bytes}},
+        session=session,
     )
+    if res.matched_count == 0:
+        raise RuntimeError(
+            f"Baris kuota cabang belum siap: {branch_scope}"
+        )
 
 
 def list_children(
@@ -542,9 +565,14 @@ def list_children(
 
 
 def update_folder(
-    db: Database, folder_id: str, expected_version: int, patch: dict[str, Any]
+    db: Database,
+    folder_id: str,
+    expected_version: int,
+    patch: dict[str, Any],
+    *,
+    session: Any | None = None,
 ) -> dict[str, Any] | None:
-    require_company_documents_indexes(db)
+    require_company_documents_indexes(db, session=session)
     patch = dict(patch)
     patch["version"] = expected_version + 1
     patch["updated_at"] = _now()
@@ -558,6 +586,7 @@ def update_folder(
             {"$set": patch},
             return_document=ReturnDocument.AFTER,
             projection={"_id": 0},
+            session=session,
         )
     except DuplicateKeyError as exc:
         raise ValueError("Nama folder bentrok di lokasi tujuan.") from exc
@@ -565,9 +594,14 @@ def update_folder(
 
 
 def update_document(
-    db: Database, document_id: str, expected_version: int, patch: dict[str, Any]
+    db: Database,
+    document_id: str,
+    expected_version: int,
+    patch: dict[str, Any],
+    *,
+    session: Any | None = None,
 ) -> dict[str, Any] | None:
-    require_company_documents_indexes(db)
+    require_company_documents_indexes(db, session=session)
     patch = dict(patch)
     patch["version"] = expected_version + 1
     patch["updated_at"] = _now()
@@ -581,6 +615,7 @@ def update_document(
             {"$set": patch},
             return_document=ReturnDocument.AFTER,
             projection={"_id": 0},
+            session=session,
         )
     except DuplicateKeyError as exc:
         raise ValueError("Nama dokumen bentrok di lokasi tujuan.") from exc
@@ -590,31 +625,48 @@ def update_document(
 
 
 def soft_delete_folder(
-    db: Database, folder_id: str, *, actor: str, expected_version: int
+    db: Database,
+    folder_id: str,
+    *,
+    actor: str,
+    expected_version: int,
+    session: Any | None = None,
 ) -> dict[str, Any] | None:
     return update_folder(
         db,
         folder_id,
         expected_version,
         {"deleted_at": _now(), "deleted_by": actor},
+        session=session,
     )
 
 
 def soft_delete_document(
-    db: Database, document_id: str, *, actor: str, expected_version: int
+    db: Database,
+    document_id: str,
+    *,
+    actor: str,
+    expected_version: int,
+    session: Any | None = None,
 ) -> dict[str, Any] | None:
     return update_document(
         db,
         document_id,
         expected_version,
         {"deleted_at": _now(), "deleted_by": actor},
+        session=session,
     )
 
 
 def restore_folder(
-    db: Database, folder_id: str, *, actor: str, expected_version: int
+    db: Database,
+    folder_id: str,
+    *,
+    actor: str,
+    expected_version: int,
+    session: Any | None = None,
 ) -> dict[str, Any] | None:
-    require_company_documents_indexes(db)
+    require_company_documents_indexes(db, session=session)
     patch = {
         "deleted_at": None,
         "deleted_by": None,
@@ -632,15 +684,21 @@ def restore_folder(
             {"$set": patch},
             return_document=ReturnDocument.AFTER,
             projection={"_id": 0},
+            session=session,
         )
     except DuplicateKeyError as exc:
         raise ValueError("Restore gagal: nama folder bentrok.") from exc
 
 
 def restore_document(
-    db: Database, document_id: str, *, actor: str, expected_version: int
+    db: Database,
+    document_id: str,
+    *,
+    actor: str,
+    expected_version: int,
+    session: Any | None = None,
 ) -> dict[str, Any] | None:
-    require_company_documents_indexes(db)
+    require_company_documents_indexes(db, session=session)
     patch = {
         "deleted_at": None,
         "deleted_by": None,
@@ -658,6 +716,7 @@ def restore_document(
             {"$set": patch},
             return_document=ReturnDocument.AFTER,
             projection={"_id": 0},
+            session=session,
         )
     except DuplicateKeyError as exc:
         raise ValueError("Restore gagal: nama dokumen bentrok.") from exc

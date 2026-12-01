@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import random
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 from pymongo.database import Database
+from pymongo.errors import ConnectionFailure, OperationFailure
 
 from app.auth.permissions import (
     PERM_DOCUMENTS_DELETE,
@@ -266,6 +269,29 @@ def rename_folder(
     return docs.public_folder(updated)
 
 
+def _run_docs_transaction(
+    db: Database, operation: Callable[[Any], Any], *, attempts: int = 5
+) -> Any:
+    """Mongo multi-doc transaction with transient retry (replica-set required)."""
+    last_error: Exception | None = None
+    total = max(1, attempts)
+    for attempt in range(total):
+        try:
+            with db.client.start_session() as session:
+                with session.start_transaction():
+                    return operation(session)
+        except (ConnectionFailure, OperationFailure) as exc:
+            if getattr(exc, "has_error_label", lambda _l: False)(
+                "TransientTransactionError"
+            ):
+                last_error = exc
+                if attempt + 1 < total:
+                    time.sleep(0.005 + random.random() * 0.02 * (attempt + 1))
+                    continue
+            raise
+    raise last_error if last_error else RuntimeError("Transaksi dokumen gagal.")
+
+
 def move_folder(
     db: Database,
     user: dict[str, Any],
@@ -293,20 +319,31 @@ def move_folder(
             )
         path_ids = parent_path
     actor = actor_email(user)
-    updated = docs.update_folder(
-        db,
-        folder_id,
-        expected_version,
-        {
-            "parent_folder_id": new_parent_folder_id,
-            "path_ids": path_ids,
-            "updated_by": actor,
-        },
-    )
-    if updated is None:
-        raise DocumentsConflictError("Folder berubah — muat ulang lalu coba lagi.")
-    # Re-path direct descendants path_ids prefixes (best-effort for moved subtree).
-    _repath_descendants(db, folder_id=folder_id, new_prefix=path_ids + [folder_id])
+    new_prefix = path_ids + [folder_id]
+
+    def _txn(session: Any) -> dict[str, Any]:
+        updated = docs.update_folder(
+            db,
+            folder_id,
+            expected_version,
+            {
+                "parent_folder_id": new_parent_folder_id,
+                "path_ids": path_ids,
+                "updated_by": actor,
+            },
+            session=session,
+        )
+        if updated is None:
+            raise DocumentsConflictError("Folder berubah — muat ulang lalu coba lagi.")
+        _repath_descendants(
+            db,
+            folder_id=folder_id,
+            new_prefix=new_prefix,
+            session=session,
+        )
+        return updated
+
+    updated = _run_docs_transaction(db, _txn)
     _audit(
         db,
         action="documents.folder.move",
@@ -321,13 +358,18 @@ def move_folder(
 
 
 def _repath_descendants(
-    db: Database, *, folder_id: str, new_prefix: list[str]
+    db: Database,
+    *,
+    folder_id: str,
+    new_prefix: list[str],
+    session: Any | None = None,
 ) -> None:
-    """Update path_ids for descendants after a move (non-transactional best effort)."""
+    """Update path_ids for descendants after a move (same transaction when provided)."""
     coll = docs.folders_collection(db)
     for child in coll.find(
         {"path_ids": folder_id, "deleted_at": None},
         {"folder_id": 1, "path_ids": 1, "parent_folder_id": 1},
+        session=session,
     ):
         old_path = list(child.get("path_ids") or [])
         try:
@@ -338,6 +380,7 @@ def _repath_descendants(
         coll.update_one(
             {"folder_id": child["folder_id"]},
             {"$set": {"path_ids": rebuilt, "updated_at": _now()}},
+            session=session,
         )
 
 
@@ -355,39 +398,20 @@ def trash_folder(
     code = assert_documents_branch(user, folder["branch_scope"])
     actor = actor_email(user)
     batch = uuid.uuid4().hex
-    updated = docs.soft_delete_folder(
-        db, folder_id, actor=actor, expected_version=expected_version
-    )
-    if updated is None:
-        raise DocumentsConflictError("Folder berubah — muat ulang lalu coba lagi.")
-    docs.folders_collection(db).update_one(
-        {"folder_id": folder_id},
-        {"$set": {"trash_batch_id": batch}},
-    )
-    # Cascade soft-delete descendants + files under this subtree.
-    now = _now()
-    docs.folders_collection(db).update_many(
-        {
-            "branch_scope": code,
-            "path_ids": folder_id,
-            "deleted_at": None,
-        },
-        {
-            "$set": {
-                "deleted_at": now,
-                "deleted_by": actor,
-                "trash_batch_id": batch,
-                "updated_at": now,
-            },
-            "$inc": {"version": 1},
-        },
-    )
-    subtree_ids = [folder_id] + [
+
+    # Snapshot files that will be trashed (pre-txn) for quota adjustment size.
+    descendant_folder_ids = [
         f["folder_id"]
         for f in docs.folders_collection(db).find(
-            {"trash_batch_id": batch}, {"folder_id": 1}
+            {
+                "branch_scope": code,
+                "path_ids": folder_id,
+                "deleted_at": None,
+            },
+            {"folder_id": 1},
         )
     ]
+    subtree_ids = [folder_id] + descendant_folder_ids
     to_trash = list(
         docs.documents_collection(db).find(
             {
@@ -398,32 +422,74 @@ def trash_folder(
             {"size_bytes": 1},
         )
     )
-    docs.documents_collection(db).update_many(
-        {
-            "branch_scope": code,
-            "folder_id": {"$in": subtree_ids},
-            "deleted_at": None,
-        },
-        {
-            "$set": {
-                "deleted_at": now,
-                "deleted_by": actor,
-                "trash_batch_id": batch,
-                "updated_at": now,
-            },
-            "$inc": {"version": 1},
-        },
-    )
     freed = sum(int(r.get("size_bytes") or 0) for r in to_trash)
-    if freed:
-        docs.adjust_committed_quota(db, branch_scope=code, delta_bytes=-freed)
+    # Quota row must exist before txn — inserts inside txn can abort on DupKey.
+    docs.ensure_quota_row(db, code)
+
+    def _txn(session: Any) -> dict[str, Any]:
+        updated = docs.soft_delete_folder(
+            db,
+            folder_id,
+            actor=actor,
+            expected_version=expected_version,
+            session=session,
+        )
+        if updated is None:
+            raise DocumentsConflictError("Folder berubah — muat ulang lalu coba lagi.")
+        now = _now()
+        docs.folders_collection(db).update_one(
+            {"folder_id": folder_id},
+            {"$set": {"trash_batch_id": batch}},
+            session=session,
+        )
+        docs.folders_collection(db).update_many(
+            {
+                "branch_scope": code,
+                "path_ids": folder_id,
+                "deleted_at": None,
+            },
+            {
+                "$set": {
+                    "deleted_at": now,
+                    "deleted_by": actor,
+                    "trash_batch_id": batch,
+                    "updated_at": now,
+                },
+                "$inc": {"version": 1},
+            },
+            session=session,
+        )
+        docs.documents_collection(db).update_many(
+            {
+                "branch_scope": code,
+                "folder_id": {"$in": subtree_ids},
+                "deleted_at": None,
+            },
+            {
+                "$set": {
+                    "deleted_at": now,
+                    "deleted_by": actor,
+                    "trash_batch_id": batch,
+                    "updated_at": now,
+                },
+                "$inc": {"version": 1},
+            },
+            session=session,
+        )
+        if freed:
+            docs.adjust_committed_quota(
+                db, branch_scope=code, delta_bytes=-freed, session=session
+            )
+        return {**updated, "trash_batch_id": batch}
+
+    updated = _run_docs_transaction(db, _txn)
     _audit(
         db,
         action="documents.folder.trash",
         actor=actor,
         detail={"folder_id": folder_id, "branch_scope": code, "trash_batch_id": batch},
     )
-    return docs.public_folder({**updated, "trash_batch_id": batch})
+    return docs.public_folder(updated)
 
 
 def restore_folder(
@@ -433,6 +499,7 @@ def restore_folder(
     folder_id: str,
     expected_version: int,
 ) -> dict[str, Any]:
+    """Restore folder tree — reserve quota before any visibility change."""
     require_documents_permission(user, PERM_DOCUMENTS_MANAGE)
     folder = docs.get_folder(db, folder_id, include_deleted=True)
     if folder is None or folder.get("deleted_at") is None:
@@ -440,11 +507,8 @@ def restore_folder(
     code = assert_documents_branch(user, folder["branch_scope"])
     actor = actor_email(user)
     batch = folder.get("trash_batch_id")
-    updated = docs.restore_folder(
-        db, folder_id, actor=actor, expected_version=expected_version
-    )
-    if updated is None:
-        raise DocumentsConflictError("Restore folder gagal — bentrok atau versi berubah.")
+
+    restore_total = 0
     if batch:
         restore_files = list(
             docs.documents_collection(db).find(
@@ -453,49 +517,87 @@ def restore_folder(
             )
         )
         restore_total = sum(int(r.get("size_bytes") or 0) for r in restore_files)
-        if restore_total:
-            settings = get_settings()
-            try:
-                docs.reserve_branch_quota(
+
+    reserved = False
+    if restore_total:
+        settings = get_settings()
+        try:
+            docs.reserve_branch_quota(
+                db,
+                branch_scope=code,
+                size_bytes=restore_total,
+                max_branch_bytes=settings.documents_max_branch_bytes,
+            )
+        except ValueError as exc:
+            raise DocumentsValidationError(str(exc)) from exc
+        reserved = True
+
+    try:
+
+        def _txn(session: Any) -> dict[str, Any]:
+            updated = docs.restore_folder(
+                db,
+                folder_id,
+                actor=actor,
+                expected_version=expected_version,
+                session=session,
+            )
+            if updated is None:
+                raise DocumentsConflictError(
+                    "Restore folder gagal — bentrok atau versi berubah."
+                )
+            if batch:
+                docs.folders_collection(db).update_many(
+                    {"trash_batch_id": batch, "deleted_at": {"$ne": None}},
+                    {
+                        "$set": {
+                            "deleted_at": None,
+                            "deleted_by": None,
+                            "updated_by": actor,
+                            "updated_at": _now(),
+                        },
+                        "$inc": {"version": 1},
+                        "$unset": {"trash_batch_id": ""},
+                    },
+                    session=session,
+                )
+                docs.documents_collection(db).update_many(
+                    {"trash_batch_id": batch, "deleted_at": {"$ne": None}},
+                    {
+                        "$set": {
+                            "deleted_at": None,
+                            "deleted_by": None,
+                            "updated_by": actor,
+                            "updated_at": _now(),
+                        },
+                        "$inc": {"version": 1},
+                        "$unset": {"trash_batch_id": ""},
+                    },
+                    session=session,
+                )
+                docs.folders_collection(db).update_one(
+                    {"folder_id": folder_id},
+                    {"$unset": {"trash_batch_id": ""}},
+                    session=session,
+                )
+            if restore_total:
+                docs.commit_branch_quota(
                     db,
                     branch_scope=code,
                     size_bytes=restore_total,
-                    max_branch_bytes=settings.documents_max_branch_bytes,
+                    session=session,
                 )
-            except ValueError as exc:
-                raise DocumentsValidationError(str(exc)) from exc
-            docs.commit_branch_quota(
+            return updated
+
+        updated = _run_docs_transaction(db, _txn)
+        reserved = False
+    except Exception:
+        if reserved:
+            docs.release_branch_quota(
                 db, branch_scope=code, size_bytes=restore_total
             )
-        docs.folders_collection(db).update_many(
-            {"trash_batch_id": batch, "deleted_at": {"$ne": None}},
-            {
-                "$set": {
-                    "deleted_at": None,
-                    "deleted_by": None,
-                    "updated_by": actor,
-                    "updated_at": _now(),
-                },
-                "$inc": {"version": 1},
-                "$unset": {"trash_batch_id": ""},
-            },
-        )
-        docs.documents_collection(db).update_many(
-            {"trash_batch_id": batch, "deleted_at": {"$ne": None}},
-            {
-                "$set": {
-                    "deleted_at": None,
-                    "deleted_by": None,
-                    "updated_by": actor,
-                    "updated_at": _now(),
-                },
-                "$inc": {"version": 1},
-                "$unset": {"trash_batch_id": ""},
-            },
-        )
-        docs.folders_collection(db).update_one(
-            {"folder_id": folder_id}, {"$unset": {"trash_batch_id": ""}}
-        )
+        raise
+
     _audit(
         db,
         action="documents.folder.restore",
@@ -769,6 +871,7 @@ def restore_file(
     code = assert_documents_branch(user, doc["branch_scope"])
     actor = actor_email(user)
     size = int(doc.get("size_bytes") or 0)
+    reserved = False
     if size:
         settings = get_settings()
         try:
@@ -780,16 +883,31 @@ def restore_file(
             )
         except ValueError as exc:
             raise DocumentsValidationError(str(exc)) from exc
+        reserved = True
     try:
-        updated = docs.restore_document(
-            db, document_id, actor=actor, expected_version=expected_version
-        )
-        if updated is None:
-            raise DocumentsConflictError("Restore gagal — bentrok atau versi berubah.")
-        if size:
-            docs.commit_branch_quota(db, branch_scope=code, size_bytes=size)
+
+        def _txn(session: Any) -> dict[str, Any]:
+            updated = docs.restore_document(
+                db,
+                document_id,
+                actor=actor,
+                expected_version=expected_version,
+                session=session,
+            )
+            if updated is None:
+                raise DocumentsConflictError(
+                    "Restore gagal — bentrok atau versi berubah."
+                )
+            if size:
+                docs.commit_branch_quota(
+                    db, branch_scope=code, size_bytes=size, session=session
+                )
+            return updated
+
+        updated = _run_docs_transaction(db, _txn)
+        reserved = False
     except Exception:
-        if size:
+        if reserved:
             docs.release_branch_quota(db, branch_scope=code, size_bytes=size)
         raise
     _audit(
