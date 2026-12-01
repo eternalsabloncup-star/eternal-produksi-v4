@@ -38,6 +38,7 @@ def list_po_cancellation_reviews(
     skip: int = Query(default=0, ge=0),
     review_status: str | None = Query(default=None),
     lifecycle_risk_class: str | None = Query(default=None),
+    observation_kind: str | None = Query(default=None),
     auth: AuthContext = Depends(require_session),
 ) -> dict[str, Any]:
     from app.services.po_cancel_review_service import (
@@ -47,7 +48,7 @@ def list_po_cancellation_reviews(
 
     branch_ids, branch_scope = _branch_scope(auth)
     try:
-        return list_cancel_review_queue(
+        result = list_cancel_review_queue(
             get_db(),
             auth.user,
             branch_ids=branch_ids,
@@ -56,6 +57,45 @@ def list_po_cancellation_reviews(
             skip=skip,
             review_status=review_status,
             lifecycle_risk_class=lifecycle_risk_class,
+        )
+    except CancelReviewPermissionError as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    if observation_kind:
+        kind = str(observation_kind).strip().upper()
+        filtered = [
+            item
+            for item in (result.get("items") or [])
+            if str(item.get("observation_kind") or item.get("source_signal_type") or "")
+            .upper()
+            == kind
+            or (
+                kind == "SOURCE_MISSING_CANDIDATE"
+                and str(item.get("source_signal_type") or "").upper()
+                == "SOURCE_MISSING_CANDIDATE"
+            )
+        ]
+        result = {
+            **result,
+            "items": filtered,
+            "count": len(filtered),
+            "observation_kind_filter": kind,
+        }
+    return result
+
+
+@router.get("/notices/missing-source")
+def list_missing_source_notices(
+    limit: int = Query(default=50, ge=1, le=200),
+    skip: int = Query(default=0, ge=0),
+    auth: AuthContext = Depends(require_session),
+) -> dict[str, Any]:
+    """In-app SOURCE_MISSING_CANDIDATE notices (not customer-visible)."""
+    from app.services.po_cancel_review_service import CancelReviewPermissionError
+    from app.services.po_missing_recon_service import list_missing_notices_for_user
+
+    try:
+        return list_missing_notices_for_user(
+            get_db(), auth.user, limit=limit, skip=skip
         )
     except CancelReviewPermissionError as exc:
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc

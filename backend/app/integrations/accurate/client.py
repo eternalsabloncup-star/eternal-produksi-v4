@@ -358,6 +358,7 @@ class AccurateReadClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        allow_business_failure: bool = False,
     ) -> dict[str, Any]:
         last_err: Exception | None = None
         with self._http(follow_redirects=False) as http:
@@ -443,8 +444,15 @@ class AccurateReadClient:
                 if not isinstance(data, dict):
                     raise RuntimeError(f"{path} response bukan objek JSON.")
                 if data.get("s") is False or data.get("success") is False:
+                    if allow_business_failure:
+                        # Preserve Accurate notice/d for missing-recon classifier.
+                        out = dict(data)
+                        out["_http_status"] = int(resp.status_code)
+                        return out
                     raise RuntimeError(f"{path} mengembalikan status gagal.")
-                return data
+                out = dict(data)
+                out["_http_status"] = int(resp.status_code)
+                return out
 
         if last_err:
             raise last_err
@@ -457,7 +465,38 @@ class AccurateReadClient:
             PATH_SO_DETAIL,
             params={"id": str(accurate_id)},
         )
+        data.pop("_http_status", None)
         return self._unwrap_detail(data)
+
+    def probe_sales_order_detail(self, accurate_id: str | int) -> dict[str, Any]:
+        """M9.4C1 — classify SO detail availability without claiming deletion.
+
+        Does not mutate Eternal state. ``s:false`` bodies are returned to the
+        classifier (including Accurate ``d`` notice list). Sync path unchanged.
+        """
+        from app.services.accurate_so_detail_lookup import (
+            classify_sales_order_detail_response,
+        )
+
+        try:
+            payload = self._request_on_db_host(
+                "GET",
+                PATH_SO_DETAIL,
+                params={"id": str(accurate_id)},
+                allow_business_failure=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — classified below
+            return classify_sales_order_detail_response(
+                http_status=None,
+                payload=None,
+                error=exc,
+            )
+        http_status = payload.pop("_http_status", None)
+        return classify_sales_order_detail_response(
+            http_status=int(http_status) if http_status is not None else None,
+            payload=payload,
+            error=None,
+        )
 
     def fetch_sales_order(self, accurate_id: str | int) -> dict[str, Any]:
         return self.fetch_sales_order_detail(accurate_id)

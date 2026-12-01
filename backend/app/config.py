@@ -147,6 +147,33 @@ class Settings(BaseSettings):
         default=False,
         validation_alias=AliasChoices("V4_PO_AUTO_SYNC_ENABLED", "PO_AUTO_SYNC_ENABLED"),
     )
+    # M9.4C1 — missing-SO reconciliation (review-only). Default OFF; never activates
+    # operational cancel/freeze. Independent of PO auto-sync checkpoint/date floor.
+    po_missing_recon_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "V4_PO_MISSING_RECON_ENABLED",
+            "PO_MISSING_RECON_ENABLED",
+        ),
+    )
+    po_missing_recon_batch_size: int = Field(
+        default=20,
+        validation_alias=AliasChoices(
+            "V4_PO_MISSING_RECON_BATCH_SIZE",
+            "PO_MISSING_RECON_BATCH_SIZE",
+        ),
+        ge=1,
+        le=100,
+    )
+    po_missing_recon_min_unavailable: int = Field(
+        default=2,
+        validation_alias=AliasChoices(
+            "V4_PO_MISSING_RECON_MIN_UNAVAILABLE",
+            "PO_MISSING_RECON_MIN_UNAVAILABLE",
+        ),
+        ge=1,
+        le=10,
+    )
     receipt_auto_sync_enabled: bool = Field(
         default=False,
         validation_alias=AliasChoices(
