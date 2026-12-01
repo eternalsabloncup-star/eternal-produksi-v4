@@ -13,6 +13,7 @@ from app.api.health import router as health_router
 from app.api.operational import router as operational_router
 from app.api.paint import router as paint_router
 from app.api.po import router as po_router
+from app.api.po_cancel_reviews import router as po_cancel_reviews_router
 from app.api.production import router as production_router
 from app.api.scheduling import router as scheduling_router
 from app.api.settings import router as settings_router
@@ -62,6 +63,7 @@ def create_app() -> FastAPI:
     application.include_router(delivery_router)
     application.include_router(paint_router)
     application.include_router(analytics_router)
+    application.include_router(po_cancel_reviews_router)
     application.include_router(tracking_router)
     return application
 
