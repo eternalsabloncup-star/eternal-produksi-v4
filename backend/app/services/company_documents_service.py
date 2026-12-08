@@ -841,13 +841,29 @@ def trash_file(
     code = assert_documents_branch(user, doc["branch_scope"])
     actor = actor_email(user)
     size = int(doc.get("size_bytes") or 0)
-    updated = docs.soft_delete_document(
-        db, document_id, actor=actor, expected_version=expected_version
-    )
-    if updated is None:
-        raise DocumentsConflictError("Dokumen berubah — muat ulang lalu coba lagi.")
     if size:
-        docs.adjust_committed_quota(db, branch_scope=code, delta_bytes=-size)
+        # Quota row must exist before txn — inserts inside txn can abort on DupKey.
+        docs.ensure_quota_row(db, code)
+
+    def _txn(session: Any) -> dict[str, Any]:
+        updated = docs.soft_delete_document(
+            db,
+            document_id,
+            actor=actor,
+            expected_version=expected_version,
+            session=session,
+        )
+        if updated is None:
+            raise DocumentsConflictError(
+                "Dokumen berubah — muat ulang lalu coba lagi."
+            )
+        if size:
+            docs.adjust_committed_quota(
+                db, branch_scope=code, delta_bytes=-size, session=session
+            )
+        return updated
+
+    updated = _run_docs_transaction(db, _txn)
     _audit(
         db,
         action="documents.file.trash",
