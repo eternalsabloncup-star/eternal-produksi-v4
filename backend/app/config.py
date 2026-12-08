@@ -133,6 +133,51 @@ class Settings(BaseSettings):
             "PAINT_ACCURATE_INBOUND_ENABLED",
         ),
     )
+    # M13 Dokumen Perusahaan — GridFS limits (bytes).
+    documents_max_upload_bytes: int = Field(
+        default=50 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "DOCUMENTS_MAX_UPLOAD_BYTES",
+            "V4_DOCUMENTS_MAX_UPLOAD_BYTES",
+        ),
+        ge=1024,
+        le=500 * 1024 * 1024,
+    )
+    documents_max_branch_bytes: int = Field(
+        default=5 * 1024 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "DOCUMENTS_MAX_BRANCH_BYTES",
+            "V4_DOCUMENTS_MAX_BRANCH_BYTES",
+        ),
+        ge=1024,
+    )
+    documents_max_request_bytes: int = Field(
+        default=100 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "DOCUMENTS_MAX_REQUEST_BYTES",
+            "V4_DOCUMENTS_MAX_REQUEST_BYTES",
+        ),
+        ge=1024,
+        le=1024 * 1024 * 1024,
+    )
+    documents_max_files_per_request: int = Field(
+        default=20,
+        validation_alias=AliasChoices(
+            "DOCUMENTS_MAX_FILES_PER_REQUEST",
+            "V4_DOCUMENTS_MAX_FILES_PER_REQUEST",
+        ),
+        ge=1,
+        le=100,
+    )
+    documents_upload_spool_memory_bytes: int = Field(
+        default=1 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "DOCUMENTS_UPLOAD_SPOOL_MEMORY_BYTES",
+            "V4_DOCUMENTS_UPLOAD_SPOOL_MEMORY_BYTES",
+        ),
+        ge=64 * 1024,
+        le=16 * 1024 * 1024,
+    )
     # T5+: Selesai monitoring memakai checker fulfillment ketat.
     # Default OFF = membership Selesai mengikuti node status existing.
     strict_po_completion_enabled: bool = Field(

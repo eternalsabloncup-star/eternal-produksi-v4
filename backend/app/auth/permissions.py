@@ -57,6 +57,14 @@ PERM_PAINT_MASTER: Final = "paint.master.manage"
 PERM_PAINT_REPORTS: Final = "paint.reports.view"
 PERM_PAINT_ACCURATE_MAP: Final = "paint.accurate.map"
 
+# Dokumen Perusahaan — default deny; granted only via Global Settings.
+PERM_DOCUMENTS_VIEW: Final = "documents.view"
+PERM_DOCUMENTS_DOWNLOAD: Final = "documents.download"
+PERM_DOCUMENTS_UPLOAD: Final = "documents.upload"
+PERM_DOCUMENTS_EDIT: Final = "documents.edit"
+PERM_DOCUMENTS_DELETE: Final = "documents.delete"
+PERM_DOCUMENTS_MANAGE: Final = "documents.manage"
+
 ALL_PERMISSIONS: Final[frozenset[str]] = frozenset(
     {
         PERM_ACCESS_ALL_MODULES,
@@ -85,6 +93,12 @@ ALL_PERMISSIONS: Final[frozenset[str]] = frozenset(
         PERM_PAINT_MASTER,
         PERM_PAINT_REPORTS,
         PERM_PAINT_ACCURATE_MAP,
+        PERM_DOCUMENTS_VIEW,
+        PERM_DOCUMENTS_DOWNLOAD,
+        PERM_DOCUMENTS_UPLOAD,
+        PERM_DOCUMENTS_EDIT,
+        PERM_DOCUMENTS_DELETE,
+        PERM_DOCUMENTS_MANAGE,
     }
 )
 
@@ -169,6 +183,8 @@ SENSITIVE_MODULE_PERMISSIONS: Final[frozenset[str]] = frozenset(
         PERM_PAINT_STOCKTAKE_FINALIZE,
         PERM_PAINT_MASTER,
         PERM_PAINT_ACCURATE_MAP,
+        PERM_DOCUMENTS_DELETE,
+        PERM_DOCUMENTS_MANAGE,
     }
 )
 

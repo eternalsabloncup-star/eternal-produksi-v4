@@ -49,6 +49,12 @@ export const MODULE_PERM_LABEL: Record<string, string> = {
   "paint.master.manage": "Manajemen Cat — master",
   "paint.reports.view": "Manajemen Cat — laporan",
   "paint.accurate.map": "Manajemen Cat — mapping Accurate",
+  "documents.view": "Dokumen Perusahaan — lihat",
+  "documents.download": "Dokumen Perusahaan — unduh",
+  "documents.upload": "Dokumen Perusahaan — unggah",
+  "documents.edit": "Dokumen Perusahaan — edit/pindah",
+  "documents.delete": "Dokumen Perusahaan — hapus ke sampah",
+  "documents.manage": "Dokumen Perusahaan — kelola/pulihkan",
 };
 
 export const SCOPE_LABEL: Record<string, string> = {
