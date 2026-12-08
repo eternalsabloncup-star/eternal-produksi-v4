@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -285,11 +285,12 @@ def test_four_jobs_accept_month_boundary_fixture(job: str) -> None:
     assert SORT_INCREMENTAL == "lastUpdate|desc"
 
 
-def test_timezone_suffix_formats_supported_as_naive() -> None:
-    # Offset/Z di-strip ke naive — tanpa menebak konversi zona.
+def test_timezone_suffix_formats_normalized_to_utc() -> None:
+    # Offset eksplisit menunjukkan instant absolut, bukan wall-clock naive.
     a = parse_accurate_last_update("2026-12-01T10:00:00Z")
     b = parse_accurate_last_update("2026-12-01T09:00:00+00:00")
-    assert a is not None and b is not None
+    assert a == datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    assert b == datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
     assert _last_update_desc_ok(
         [{"lastUpdate": "2026-12-01T10:00:00Z"}, {"lastUpdate": "2026-12-01T09:00:00+00:00"}]
     ) is True
@@ -433,3 +434,57 @@ def test_hot_ok_crawl_fail_preserves_budget_lock_and_allows_retry(db: Database) 
         assert counters2["failed"] == 0
     finally:
         release_job_lock(db, job="sj", owner_token=token)
+
+
+def test_offsets_compare_absolute_instants() -> None:
+    rows = [
+        {"lastUpdate": "2026-12-01T10:00:00+07:00"},
+        {"lastUpdate": "2026-12-01T09:00:00Z"},
+    ]
+    assert _last_update_desc_ok(rows) is False
+    assert _last_update_desc_ok(list(reversed(rows))) is True
+    assert _last_update_desc_ok([
+        {"lastUpdate": "2026-12-01T10:00:00+07:00"},
+        {"lastUpdate": "2026-12-01T03:00:00Z"},
+    ]) is True
+
+
+def test_mixed_naive_and_aware_fails_closed() -> None:
+    rows = [
+        {"lastUpdate": "01/12/2026 10:00:00"},
+        {"lastUpdate": "2026-12-01T09:00:00Z"},
+    ]
+    assert _last_update_desc_ok(rows) is False
+    assert _last_update_desc_ok(list(reversed(rows))) is False
+
+
+def test_epoch_seconds_and_milliseconds_are_utc() -> None:
+    expected = datetime.fromtimestamp(1800000001, tz=timezone.utc)
+    assert parse_accurate_last_update("1800000001") == expected
+    assert parse_accurate_last_update("1800000001000") == expected
+
+
+def test_diagnostic_prioritizes_real_inversion_over_lexical_break() -> None:
+    from app.services.accurate_auto_sync.date_floor import sanitize_last_update_sort_break
+
+    rows = [
+        {"id": 1, "lastUpdate": "01/12/2026 10:00:00"},
+        {"id": 2, "lastUpdate": "30/11/2026 09:00:00"},
+        {"id": 3, "lastUpdate": "30/11/2026 11:00:00"},
+    ]
+    assert _last_update_desc_ok(rows) is False
+    meta = sanitize_last_update_sort_break(rows)
+    assert meta is not None
+    assert meta["pos_curr"] == 2
+    assert meta["chrono_ok_pair"] is False
+
+
+def test_diagnostic_invalid_timestamp_does_not_echo_raw_value() -> None:
+    from app.services.accurate_auto_sync.date_floor import sanitize_last_update_sort_break
+
+    rows = [{"id": 1, "lastUpdate": "unexpected-value"}]
+    assert _last_update_desc_ok(rows) is False
+    meta = sanitize_last_update_sort_break(rows)
+    assert meta is not None
+    assert meta["reason"] == "invalid_timestamp"
+    assert "unexpected-value" not in str(meta)
