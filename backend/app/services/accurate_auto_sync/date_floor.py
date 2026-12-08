@@ -13,7 +13,7 @@ Filter list mengurangi histori; backend tetap memvalidasi ``transDate`` detail.
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -96,7 +96,8 @@ _LAST_UPDATE_FORMATS: tuple[str, ...] = (
 def parse_accurate_last_update(value: Any) -> datetime | None:
     """Parse ``lastUpdate`` Accurate untuk guard sort kronologis.
 
-    Returns ``None`` jika kosong/invalid. Tidak mengasumsikan timezone offset.
+    Returns ``None`` jika kosong/invalid. Wall-clock tanpa offset tetap naive;
+    timestamp ber-offset dan epoch dinormalisasi ke UTC.
     Mendukung format live dd/MM/yyyy HH:MM:SS dan epoch digit (fixture tes).
     """
     text = as_text(value).strip()
@@ -113,18 +114,16 @@ def parse_accurate_last_update(value: Any) -> datetime | None:
         elif n < 1_000_000_000:
             return None
         try:
-            return datetime.fromtimestamp(n)
+            return datetime.fromtimestamp(n, tz=timezone.utc)
         except (OverflowError, OSError, ValueError):
             return None
     cleaned = text
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1]
     try:
-        if "T" in cleaned and ("+" in cleaned[10:] or cleaned.count("-") >= 3):
-            return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(
-                tzinfo=None
-            )
-    except ValueError:
+        if "T" in text or " " in text:
+            iso = datetime.fromisoformat(text)
+            if iso.tzinfo is not None:
+                return iso.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         pass
     for fmt in _LAST_UPDATE_FORMATS:
         try:
@@ -153,6 +152,9 @@ def last_update_timestamps_desc_ok(rows: list[dict[str, Any]]) -> bool | None:
     if not stamps:
         return None
     for prev, cur in zip(stamps, stamps[1:]):
+        # Jangan menebak zona timestamp naive untuk membandingkan dengan instant UTC.
+        if (prev.tzinfo is None) != (cur.tzinfo is None):
+            return False
         if prev < cur:
             return False
     return True
@@ -167,6 +169,7 @@ def sanitize_last_update_sort_break(
     prev_raw: str | None = None
     prev_dt: datetime | None = None
     prev_id: str | None = None
+    fallback: dict[str, Any] | None = None
     for idx, row in enumerate(rows):
         raw = as_text(row.get("lastUpdate"))
         cur_id = as_text(row.get("id"))
@@ -174,15 +177,19 @@ def sanitize_last_update_sort_break(
             "id#" + hashlib.sha256(cur_id.encode()).hexdigest()[:10] if cur_id else None
         )
         parsed = parse_accurate_last_update(raw) if raw else None
+        if raw and parsed is None:
+            return {"pos_curr": idx, "pseudo_curr": pseudo, "reason": "invalid_timestamp"}
         if prev_raw is not None:
             lex_ok = prev_raw >= raw
             chrono_ok = (
                 None
                 if prev_dt is None or parsed is None
+                else False
+                if (prev_dt.tzinfo is None) != (parsed.tzinfo is None)
                 else prev_dt >= parsed
             )
             if lex_ok is False or chrono_ok is False:
-                return {
+                evidence = {
                     "pos_prev": idx - 1,
                     "pos_curr": idx,
                     "pseudo_prev": (
@@ -199,10 +206,14 @@ def sanitize_last_update_sort_break(
                     "lex_ok_pair": lex_ok,
                     "chrono_ok_pair": chrono_ok,
                 }
+                if chrono_ok is False:
+                    return evidence
+                if fallback is None:
+                    fallback = evidence
         prev_raw = raw
         prev_dt = parsed
         prev_id = cur_id
-    return None
+    return fallback
 
 
 def accurate_trans_date_filter_params(start: date) -> dict[str, str]:
