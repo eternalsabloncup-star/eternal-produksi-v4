@@ -118,8 +118,9 @@ class FakeClient:
         self.invoices = invoices
         self.receipts = receipts
         self.detail_calls = 0
-        self._inv_lu = {int(k): k for k in invoices}
-        self._rcpt_lu = {int(k): k for k in receipts}
+        # Epoch detik parseable oleh guard kronologis (bukan id mentah).
+        self._inv_lu = {int(k): str(1_800_000_000 + int(k)) for k in invoices}
+        self._rcpt_lu = {int(k): str(1_800_000_000 + int(k)) for k in receipts}
 
     def fetch_sales_invoice_list(self, *, params=None):
         return _page_rows(

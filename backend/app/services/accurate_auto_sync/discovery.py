@@ -41,6 +41,8 @@ from app.services.accurate_auto_sync.date_floor import (
     accurate_trans_date_filter_params,
     classify_trans_date,
     configured_date_floor,
+    last_update_timestamps_desc_ok,
+    sanitize_last_update_sort_break,
 )
 from app.services.accurate_auto_sync.locks import AutoSyncLockError, refresh_job_lock
 
@@ -74,8 +76,11 @@ def _ids_monotonic_asc(rows: list[dict[str, Any]]) -> bool:
     return True
 
 
-def _last_update_desc_ok(rows: list[dict[str, Any]]) -> bool | None:
-    """True/False if lastUpdate present on all rows; None if field absent."""
+def _lexicographic_last_update_desc_ok(rows: list[dict[str, Any]]) -> bool | None:
+    """Legacy string guard — false-positive di batas bulan (dd/MM/yyyy).
+
+    Dipertahankan hanya untuk regresi/tes; jangan dipakai di jalur produksi.
+    """
     stamps: list[str] = []
     for row in rows:
         lu = row.get("lastUpdate")
@@ -85,6 +90,11 @@ def _last_update_desc_ok(rows: list[dict[str, Any]]) -> bool | None:
     if not stamps:
         return None
     return stamps == sorted(stamps, reverse=True)
+
+
+def _last_update_desc_ok(rows: list[dict[str, Any]]) -> bool | None:
+    """Guard kronologis lastUpdate|desc (tie diizinkan; invalid → False)."""
+    return last_update_timestamps_desc_ok(rows)
 
 
 def run_discovery_cycle(
@@ -310,14 +320,16 @@ def run_discovery_cycle(
                 sort_warnings.append("incremental_lastUpdate_not_desc")
                 stopped_reason = "sort_unstable"
                 counters["failed"] += 1
-                failures.append(
-                    {
-                        "stage": "list_sort_guard",
-                        "page": page,
-                        "sort": SORT_INCREMENTAL,
-                        "code": "sort_unstable",
-                    }
-                )
+                fail_doc: dict[str, Any] = {
+                    "stage": "list_sort_guard",
+                    "page": page,
+                    "sort": SORT_INCREMENTAL,
+                    "code": "sort_unstable",
+                }
+                break_meta = sanitize_last_update_sort_break(rows)
+                if break_meta is not None:
+                    fail_doc["break"] = break_meta
+                failures.append(fail_doc)
                 return False
             if not rows:
                 checkpoint["incremental_next_page"] = 1

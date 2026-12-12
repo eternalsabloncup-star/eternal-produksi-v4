@@ -120,8 +120,9 @@ class FakeDocClient:
         self.receipts = receipts
         self.list_calls = 0
         self.detail_calls = 0
-        self._inv_lu = {int(k): k for k in invoices}
-        self._rcpt_lu = {int(k): k for k in receipts}
+        # Epoch detik parseable oleh guard kronologis (bukan id mentah).
+        self._inv_lu = {int(k): str(1_800_000_000 + int(k)) for k in invoices}
+        self._rcpt_lu = {int(k): str(1_800_000_000 + int(k)) for k in receipts}
 
     def _page(self, ids: list[int], params: dict[str, Any] | None, updates: dict[int, str]):
         params = params or {}
